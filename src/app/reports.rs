@@ -1,5 +1,4 @@
 use std::cell::OnceCell;
-use std::collections::HashSet;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
@@ -7,64 +6,24 @@ use crate::io::{
     paths::{REPORT_DIR, validate_output_dir},
     publisher,
 };
-use crate::jobs::{self, Category};
 use crate::model::ProcessError;
 use crate::reporting::{data::CommonInputs, finance_wb, ledger::LedgerBatch, summary_wb};
 
-const SUMMARY_DEPENDENCIES: &[Category] = &[
-    Category::Invoice,
-    Category::Coupons,
-    Category::UploadedAppliance,
-    Category::UploadedDigital,
-    Category::RefundAppliance,
-    Category::RefundDigital,
-];
-
-const FINANCE_DEPENDENCIES: &[Category] = &[
-    Category::Invoice,
-    Category::Coupons,
-    Category::UploadedAppliance,
-    Category::UploadedDigital,
-    Category::RefundAppliance,
-    Category::RefundDigital,
-    Category::UnionPay,
-];
-
-pub(super) fn run_all(input: &Path, cleaned: &Path, success: &HashSet<Category>) -> bool {
+pub(super) fn run_all(input: &Path, cleaned: &Path) -> bool {
     let output = input
         .parent()
         .expect("validated input has parent")
         .join(REPORT_DIR);
     let common_inputs = OnceCell::new();
     let mut all_ok = true;
-    for (stem, dependencies, generator) in [
+    for (stem, generator) in [
         (
             "国补上传情况汇总",
-            SUMMARY_DEPENDENCIES,
             summary_wb::generate_with_inputs
                 as fn(&Path, &Path, &CommonInputs) -> Result<Vec<String>, String>,
         ),
-        (
-            "26年国补门店财务统筹表",
-            FINANCE_DEPENDENCIES,
-            finance_wb::generate_with_inputs,
-        ),
+        ("26年国补门店财务统筹表", finance_wb::generate_with_inputs),
     ] {
-        let missing: Vec<_> = jobs::registry()
-            .iter()
-            .filter(|job| {
-                dependencies.contains(&job.category()) && !success.contains(&job.category())
-            })
-            .map(|job| format!("{}.xlsx", job.output_stem()))
-            .collect();
-        if !missing.is_empty() {
-            println!(
-                "[{stem}] 跳过报表：本次未成功发布 {}，不使用旧文件。",
-                missing.join("、")
-            );
-            all_ok = false;
-            continue;
-        }
         all_ok &= attempt(stem, || {
             validate_output_dir(input)?;
             generate_and_publish(stem, &output, |path| {
@@ -159,10 +118,9 @@ mod tests {
             sheet.write_string(1, 1, "审核终止").unwrap();
             book.save(cleaned.join(name)).unwrap();
         }
-        let success = jobs::registry().iter().map(|job| job.category()).collect();
         crate::reporting::reader::take_read_paths();
         // Tables parse, but missing business fields make both renderers fail independently.
-        assert!(!run_all(&input, &cleaned, &success));
+        assert!(!run_all(&input, &cleaned));
         let paths = crate::reporting::reader::take_read_paths();
         assert_eq!(paths.len(), 7);
         for name in names {
@@ -196,8 +154,8 @@ mod tests {
             sheet.write_string(5, col as u16, *header).unwrap();
         }
         invoices.save(input.join("发票_20260201.xlsx")).unwrap();
-        // 清洗全部失败：原有报表跳过；家电台账缺少补贴明细失败；数码台账照常发布。
-        assert!(!run_all(&input, &root.join("国补明细"), &HashSet::new()));
+        // 缺少清洗明细和家电原始补贴明细，各自报错，数码台账照常发布。
+        assert!(!run_all(&input, &root.join("国补明细")));
         assert_eq!(
             std::fs::read(reports.join("家电台账.xlsx")).unwrap(),
             b"old ledger"

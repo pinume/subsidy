@@ -1,7 +1,9 @@
 use std::fmt;
 use std::path::Path;
 
-use calamine::{Data, ExcelDateTime, ExcelDateTimeType, Range, Reader, Xlsx, open_workbook};
+use calamine::{
+    Data, Error, ExcelDateTime, ExcelDateTimeType, Range, Reader, Sheets, open_workbook,
+};
 use rust_xlsxwriter::IntoExcelDateTime;
 
 use crate::model::ProcessError;
@@ -129,8 +131,12 @@ pub(crate) fn for_each_sheet(
     wanted: impl Fn(&str) -> bool,
     mut visit: impl FnMut(SheetGrid) -> Result<(), ProcessError>,
 ) -> Result<(), ProcessError> {
-    let mut workbook: Xlsx<_> = open_workbook(path)
-        .map_err(|error| ProcessError::Read(format!("{}：{error}", path.display())))?;
+    let mut workbook = if path.extension().is_some_and(|ext| ext == "xls") {
+        open_workbook(path).map(Sheets::Xls).map_err(Error::Xls)
+    } else {
+        open_workbook(path).map(Sheets::Xlsx).map_err(Error::Xlsx)
+    }
+    .map_err(|error| ProcessError::Read(format!("{}：{error}", path.display())))?;
     for name in workbook.sheet_names() {
         if !wanted(&name) {
             continue;

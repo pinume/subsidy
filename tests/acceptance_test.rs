@@ -215,7 +215,7 @@ fn real_dataset_invariants() {
         assert!(red.is_empty() || !row[25].to_string().is_empty());
     }
 
-    // A failed UnionPay publication must skip finance while summary still succeeds.
+    // 银联明细的目标路径被目录占用，财务统筹读取失败，汇总仍成功。
     let finance_before = std::fs::read(&wb2_path).unwrap();
     let unionpay = cleaned.join("银联交易明细门店.xlsx");
     let saved_unionpay = cleaned.join("saved-unionpay.xlsx");
@@ -226,19 +226,18 @@ fn real_dataset_invariants() {
     assert!(!result.status.success());
     assert!(log.contains("成功 7，失败 1"), "{log}");
     assert!(log.contains("[国补上传情况汇总] 报表成功"), "{log}");
-    assert!(log.contains("[26年国补门店财务统筹表] 跳过报表"), "{log}");
+    assert!(log.contains("[26年国补门店财务统筹表] 报表失败"), "{log}");
     assert_eq!(std::fs::read(&wb2_path).unwrap(), finance_before);
     std::fs::remove_dir(&unionpay).unwrap();
     std::fs::rename(&saved_unionpay, &unionpay).unwrap();
 
-    // With a missing raw invoice, valid old cleaned/report files must remain unused.
+    // 缺少原始发票时，两份工作簿仍可使用上次清洗的明细。
     let invoice = cleaned.join("发票明细.xlsx");
     let invoice_before = std::fs::read(&invoice).unwrap();
+    let coupons = cleaned.join("销售用券情况统计.xlsx");
+    let coupons_before = std::fs::read(&coupons).unwrap();
     let ledgers = ["家电台账.xlsx", "数码台账.xlsx"].map(|name| out_dir.join(name));
-    let reports_before: Vec<_> = [&wb1_path, &wb2_path, &ledgers[0], &ledgers[1]]
-        .into_iter()
-        .map(|path| (path, std::fs::read(path).unwrap()))
-        .collect();
+    let ledgers_before = ledgers.each_ref().map(|path| std::fs::read(path).unwrap());
     for entry in std::fs::read_dir(&input).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -249,14 +248,17 @@ fn real_dataset_invariants() {
     let result = run_cli(&root);
     let log = String::from_utf8_lossy(&result.stdout);
     assert!(!result.status.success());
-    assert_eq!(log.matches("跳过报表").count(), 2, "{log}");
+    assert!(log.contains("[销售用券情况统计] 处理失败"), "{log}");
+    assert!(log.contains("[国补上传情况汇总] 报表成功"), "{log}");
+    assert!(log.contains("[26年国补门店财务统筹表] 报表成功"), "{log}");
     // 两份台账都依赖原始发票：缺少发票时均失败并保留旧文件。
     assert!(log.contains("[家电台账] 报表失败"), "{log}");
     assert!(log.contains("[数码台账] 报表失败"), "{log}");
-    assert!(!log.contains("报表成功"), "{log}");
-    assert!(log.contains("不使用旧文件"));
     assert_eq!(std::fs::read(&invoice).unwrap(), invoice_before);
-    for (path, bytes) in reports_before {
+    assert_eq!(std::fs::read(&coupons).unwrap(), coupons_before);
+    assert_workbook_equal(&wb1_path, &standalone_summary);
+    assert_workbook_equal(&wb2_path, &standalone_finance);
+    for (path, bytes) in ledgers.iter().zip(ledgers_before) {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
@@ -704,7 +706,12 @@ fn run_cli(root: &std::path::Path) -> std::process::Output {
 }
 
 fn assert_return_trace(input: &std::path::Path, cleaned: &std::path::Path) {
-    let mut source = open_workbook_auto(input.join("收款单统计.xlsx")).unwrap();
+    let mut source = ["收款单统计.xlsx", "收款单统计.xls"]
+        .into_iter()
+        .map(|name| input.join(name))
+        .find(|path| path.is_file())
+        .map(|path| open_workbook_auto(path).unwrap())
+        .expect("应提供收款单统计源文件");
     let source = source.worksheet_range_at(0).unwrap().unwrap();
     let mut receipts = open_workbook_auto(cleaned.join("收款单统计.xlsx")).unwrap();
     let receipts = receipts.worksheet_range_at(0).unwrap().unwrap();

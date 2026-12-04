@@ -1,11 +1,10 @@
-use std::collections::HashSet;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use crate::io::paths::ensure_output_dir;
 use crate::io::publisher;
 use crate::io::xlsx_writer::write_table;
-use crate::jobs::{self, Category, Job};
+use crate::jobs::{self, Job};
 use crate::model::{ProcessError, Table};
 
 /// 按注册顺序依次执行全部八类数据；单个类别失败或 panic 不中断其余类别，
@@ -13,19 +12,19 @@ use crate::model::{ProcessError, Table};
 pub fn run_all(input_dir: &Path) -> Result<bool, ProcessError> {
     let cleaned = ensure_output_dir(input_dir)?;
     let _lock = acquire_run_lock(&cleaned)?;
-    let success = clean_all(input_dir);
-    let reports_ok = super::reports::run_all(input_dir, &cleaned, &success);
-    Ok(success.len() == jobs::registry().len() && reports_ok)
+    let cleaning_ok = clean_all(input_dir);
+    let reports_ok = super::reports::run_all(input_dir, &cleaned);
+    Ok(cleaning_ok && reports_ok)
 }
 
-fn clean_all(input_dir: &Path) -> HashSet<Category> {
+fn clean_all(input_dir: &Path) -> bool {
     let mut ctx = jobs::PipelineContext::new();
     let registry = jobs::registry();
-    let mut success = HashSet::new();
+    let mut succeeded = 0;
 
     for job in registry {
         if execute(*job, input_dir, &mut ctx) {
-            success.insert(job.category());
+            succeeded += 1;
         }
     }
 
@@ -33,10 +32,10 @@ fn clean_all(input_dir: &Path) -> HashSet<Category> {
     println!(
         "全部类别执行完毕：共 {} 项，成功 {}，失败 {}。",
         registry.len(),
-        success.len(),
-        registry.len() - success.len()
+        succeeded,
+        registry.len() - succeeded
     );
-    success
+    succeeded == registry.len()
 }
 
 fn execute(job: &dyn Job, input_dir: &Path, ctx: &mut jobs::PipelineContext) -> bool {

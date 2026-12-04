@@ -293,6 +293,24 @@ fn cli_cleans_all_eight_categories_and_publishes_four_excel_reports() {
     for (path, bytes) in originals {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
+
+    // 收款单源文件缺失时，销售用券清洗失败，两份工作簿仍读取保留的销售用券明细。
+    let receipts = input.join("收款单统计.xlsx");
+    std::fs::rename(&receipts, receipts.with_extension("bak")).unwrap();
+    let coupons = cleaned.join("销售用券情况统计.xlsx");
+    let old_coupons = std::fs::read(&coupons).unwrap();
+    let summary = reports.join("国补上传情况汇总.xlsx");
+    std::fs::remove_file(&summary).unwrap();
+    std::fs::remove_file(&finance).unwrap();
+    let result = run_cli_process(None, format!("{}\n", input.display()).as_bytes());
+    let log = String::from_utf8_lossy(&result.stdout);
+    assert!(!result.status.success(), "{log}");
+    assert!(log.contains("[销售用券情况统计] 处理失败"), "{log}");
+    assert!(log.contains("[国补上传情况汇总] 报表成功"), "{log}");
+    assert!(log.contains("[26年国补门店财务统筹表] 报表成功"), "{log}");
+    assert_eq!(std::fs::read(coupons).unwrap(), old_coupons);
+    assert!(open_workbook_auto(summary).is_ok());
+    assert_eq!(field(&finance, 0, 1, "状态"), "已回款");
     std::fs::remove_dir_all(root).unwrap();
 }
 

@@ -10,6 +10,7 @@ use super::{
 };
 
 const FILE_NAME: &str = "收款单统计.xlsx";
+const LEGACY_FILE_NAME: &str = "收款单统计.xls";
 
 pub(crate) const SOURCE_HEADERS: [&str; 60] = [
     "日期",
@@ -173,17 +174,17 @@ pub(crate) fn remark_index(records: &[ReceiptRecord]) -> MultiValueIndex {
 /// 读取并计算全部有效明细的退货`备注`，供本任务及第 10 节
 /// 销售用券情况统计的`备注`匹配复用；不做输出列裁剪。
 pub(crate) fn load_records(input_dir: &Path) -> Result<Vec<ReceiptRecord>, ProcessError> {
-    let path = input_dir.join(FILE_NAME);
-    if !path.is_file() {
-        return Err(ProcessError::NoInput {
-            pattern: FILE_NAME.to_string(),
-        });
-    }
+    let file = [FILE_NAME, LEGACY_FILE_NAME]
+        .into_iter()
+        .find(|name| input_dir.join(name).is_file())
+        .ok_or_else(|| ProcessError::NoInput {
+            pattern: format!("{FILE_NAME} 或 {LEGACY_FILE_NAME}"),
+        })?;
 
-    let sheets = open_sheets(&path)?;
+    let sheets = open_sheets(&input_dir.join(file))?;
     if sheets.len() != 1 {
         return Err(ProcessError::Structure {
-            file: FILE_NAME.to_string(),
+            file: file.to_string(),
             sheet: String::new(),
             detail: format!("工作表数量异常：应为 1 个，实际为 {} 个", sheets.len()),
         });
@@ -193,7 +194,7 @@ pub(crate) fn load_records(input_dir: &Path) -> Result<Vec<ReceiptRecord>, Proce
 
     let Some(columns) = SourceColumns::from_header(&sheet.row_texts(2)) else {
         return Err(ProcessError::Structure {
-            file: FILE_NAME.to_string(),
+            file: file.to_string(),
             sheet: sheet_name,
             detail: "第2行表头与规定的60个字段不一致".to_string(),
         });
@@ -203,7 +204,7 @@ pub(crate) fn load_records(input_dir: &Path) -> Result<Vec<ReceiptRecord>, Proce
     let total_marker = sheet.cell(last_row, 1).to_string();
     if total_marker != "合计" {
         return Err(ProcessError::Structure {
-            file: FILE_NAME.to_string(),
+            file: file.to_string(),
             sheet: sheet_name,
             detail: format!("最后一个实际有值行第1列应为“合计”，实际为“{total_marker}”"),
         });
@@ -211,7 +212,7 @@ pub(crate) fn load_records(input_dir: &Path) -> Result<Vec<ReceiptRecord>, Proce
 
     let mut records = Vec::new();
     for row in 3..last_row {
-        records.push(read_row(sheet, &columns, row, FILE_NAME, &sheet_name)?);
+        records.push(read_row(sheet, &columns, row, file, &sheet_name)?);
     }
 
     compute_remarks(&mut records);

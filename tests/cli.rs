@@ -168,8 +168,13 @@ fn cli_runs_all_categories_without_menu_and_publishes_to_detail_dir() {
     assert!(!base.join("国补明细/银联交易明细所有.xlsx").exists());
     assert_eq!(std::fs::read_dir(base.join("国补明细")).unwrap().count(), 3);
     assert_eq!(std::fs::read(&stale).unwrap(), b"stale invoice");
-    assert_eq!(output.matches("跳过报表").count(), 2);
-    assert!(output.contains("不使用旧文件"));
+    for title in ["国补上传情况汇总", "26年国补门店财务统筹表"] {
+        let error = output
+            .lines()
+            .find(|line| line.starts_with(&format!("[{title}] 报表失败")))
+            .unwrap_or_else(|| panic!("{output}"));
+        assert!(error.contains("销售用券情况统计.xlsx"), "{error}");
+    }
     for name in [
         "国补上传情况汇总.xlsx",
         "国补上传情况汇总.md",
