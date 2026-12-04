@@ -84,6 +84,7 @@ struct RefundConfig {
     output_stem: &'static str,
     /// 文件名后缀，如`年家电类以旧换新补贴明细已经回款下发.xlsx`；前面须为 4 位数字年份。
     filename_suffix: &'static str,
+    short_filename_suffix: &'static str,
     /// 每个统一字段（按 24 列顺序）对应的已确认同义源字段名候选集合。
     field_synonyms: [&'static [&'static str]; 24],
     /// 判定"批次明细表"的基础字段索引；缺失任一项即为待映射异常，终止处理。
@@ -129,6 +130,7 @@ const APPLIANCE_CONFIG: RefundConfig = RefundConfig {
     title: "家电电脑回款明细",
     output_stem: "回款明细家电电脑",
     filename_suffix: "年家电类以旧换新补贴明细已经回款下发.xlsx",
+    short_filename_suffix: "年以旧换新补贴明细.xlsx",
     field_synonyms: APPLIANCE_SYNONYMS,
     required_indices: &APPLIANCE_REQUIRED,
     dealer_code: MERCHANT_APPLIANCE,
@@ -168,6 +170,7 @@ const DIGITAL_CONFIG: RefundConfig = RefundConfig {
     title: "数码回款明细",
     output_stem: "回款明细数码",
     filename_suffix: "年数码补贴明细已经回款下发.xlsx",
+    short_filename_suffix: "年数码补贴明细.xlsx",
     field_synonyms: DIGITAL_SYNONYMS,
     required_indices: &DIGITAL_REQUIRED,
     dealer_code: MERCHANT_DIGITAL,
@@ -208,11 +211,9 @@ impl Job for RefundJob {
 }
 
 /// 文件名须为`<4 位年份><后缀>`，如`2026年家电类以旧换新补贴明细已经回款下发.xlsx`。
-fn matches_filename(name: &str, suffix: &str) -> bool {
-    match name.strip_suffix(suffix) {
-        Some(year) => year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()),
-        None => false,
-    }
+fn filename_year<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    name.strip_suffix(suffix)
+        .filter(|year| year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// 比例字段：接受十进制数值，或带`%`的文本（按 100 换算为底层比例）。
@@ -381,24 +382,6 @@ fn output_columns() -> Vec<Column> {
         .collect()
 }
 
-/// 在候选文件中选择文件名年份最新的一个；不合并较早年份的文件。
-fn select_latest_file(candidates: Vec<PathBuf>, suffix: &str) -> Result<PathBuf, ProcessError> {
-    let dated: Vec<(PathBuf, u32)> = candidates
-        .into_iter()
-        .map(|path| {
-            let year = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(suffix))
-                .and_then(|y| y.parse::<u32>().ok())
-                .expect("candidates are pre-filtered by matches_filename");
-            (path, year)
-        })
-        .collect();
-
-    pick_unique_latest(dated, "最新年份无法唯一确定：多个文件对应同一最新年份")
-}
-
 impl RefundJob {
     /// 逐张遍历本类别原始补贴明细的批次表；回款清洗与台账共用同一读取规则。
     pub(crate) fn for_each_batch_sheet(
@@ -525,22 +508,31 @@ fn locate_header(sheet: &SheetGrid, config: &RefundConfig) -> Result<u32, String
     ))
 }
 
+/// §7.1、§8.1：先比较年份，同年优先选择“已经回款下发”。
 fn source_file(config: &RefundConfig, input_dir: &Path) -> Result<PathBuf, ProcessError> {
-    let candidates: Vec<PathBuf> = list_xlsx_files(input_dir)?
+    let candidates: Vec<_> = list_xlsx_files(input_dir)?
         .into_iter()
-        .filter(|path| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| matches_filename(n, config.filename_suffix))
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?;
+            let (year, paid_out) = filename_year(name, config.filename_suffix)
+                .map(|year| (year, true))
+                .or_else(|| {
+                    filename_year(name, config.short_filename_suffix).map(|year| (year, false))
+                })?;
+            let year = year.parse::<u32>().ok()?;
+            Some((path, (year, paid_out)))
         })
         .collect();
 
     if candidates.is_empty() {
         return Err(ProcessError::NoInput {
-            pattern: format!("yyyy{}", config.filename_suffix),
+            pattern: format!(
+                "yyyy{} 或 yyyy{}",
+                config.filename_suffix, config.short_filename_suffix
+            ),
         });
     }
-    select_latest_file(candidates, config.filename_suffix)
+    pick_unique_latest(candidates, "最新年份和文件名优先级相同，无法唯一确定源文件")
 }
 
 fn run_refund(config: &RefundConfig, input_dir: &Path) -> Result<Table, ProcessError> {
@@ -881,19 +873,28 @@ mod tests {
     }
 
     #[test]
-    fn matches_filename_requires_four_digit_year_prefix() {
-        assert!(matches_filename(
-            "2026年家电类以旧换新补贴明细已经回款下发.xlsx",
-            "年家电类以旧换新补贴明细已经回款下发.xlsx"
-        ));
-        assert!(!matches_filename(
-            "26年家电类以旧换新补贴明细已经回款下发.xlsx",
-            "年家电类以旧换新补贴明细已经回款下发.xlsx"
-        ));
-        assert!(!matches_filename(
-            "2026年数码补贴明细已经回款下发.xlsx",
-            "年家电类以旧换新补贴明细已经回款下发.xlsx"
-        ));
+    fn filename_year_requires_four_digit_year_prefix() {
+        assert_eq!(
+            filename_year(
+                "2026年家电类以旧换新补贴明细已经回款下发.xlsx",
+                "年家电类以旧换新补贴明细已经回款下发.xlsx"
+            ),
+            Some("2026")
+        );
+        assert!(
+            filename_year(
+                "26年家电类以旧换新补贴明细已经回款下发.xlsx",
+                "年家电类以旧换新补贴明细已经回款下发.xlsx"
+            )
+            .is_none()
+        );
+        assert!(
+            filename_year(
+                "2026年数码补贴明细已经回款下发.xlsx",
+                "年家电类以旧换新补贴明细已经回款下发.xlsx"
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -1438,39 +1439,33 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// 只读取新文件名；旧文件名不回退，与新文件共存时也不参与。
+    /// §7.1、§8.1：两种文件名都可用，先比较年份，同年优先选择“已经回款下发”。
     #[test]
-    fn ignores_old_source_filenames() {
-        let dir = unique_temp_path("refund-old-name");
-        std::fs::create_dir_all(&dir).unwrap();
-        let old = [
-            ("2026年以旧换新补贴明细.xlsx", &REFUND_APPLIANCE),
-            ("2026年数码补贴明细.xlsx", &REFUND_DIGITAL),
-        ];
-        for (name, _) in old {
-            write_workbook(
-                &dir.join(name),
-                &[(
-                    "批次",
-                    &APPLIANCE_HEADER,
-                    &[appliance_row("OLD", "M", "T", "1")],
-                )],
-            );
+    fn selects_latest_source_across_both_filename_formats() {
+        for (config, short_name, long_name) in [
+            (
+                &APPLIANCE_CONFIG,
+                "2026年以旧换新补贴明细.xlsx",
+                "2026年家电类以旧换新补贴明细已经回款下发.xlsx",
+            ),
+            (
+                &DIGITAL_CONFIG,
+                "2026年数码补贴明细.xlsx",
+                "2026年数码补贴明细已经回款下发.xlsx",
+            ),
+        ] {
+            let dir = unique_temp_path("refund-source-names");
+            std::fs::create_dir_all(&dir).unwrap();
+            let short = dir.join(short_name);
+            let long = dir.join(long_name);
+            let older_long = dir.join(long_name.replacen("2026", "2025", 1));
+            std::fs::File::create(&older_long).unwrap();
+            std::fs::File::create(&short).unwrap();
+            assert_eq!(source_file(config, &dir).unwrap(), short);
+            std::fs::File::create(&long).unwrap();
+            assert_eq!(source_file(config, &dir).unwrap(), long);
+            std::fs::remove_dir_all(dir).unwrap();
         }
-        for (_, job) in old {
-            assert!(matches!(job.run(&dir), Err(ProcessError::NoInput { .. })));
-        }
-        write_workbook(
-            &dir.join("2026年家电类以旧换新补贴明细已经回款下发.xlsx"),
-            &[(
-                "批次",
-                &APPLIANCE_HEADER,
-                &[appliance_row("NEW", "M", "T", "1")],
-            )],
-        );
-        let table = REFUND_APPLIANCE.run(&dir).unwrap();
-        assert_eq!(table.rows.iter().map(label_of).collect::<Vec<_>>(), ["NEW"]);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

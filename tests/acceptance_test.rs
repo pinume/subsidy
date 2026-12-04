@@ -333,6 +333,13 @@ fn assert_ledgers(input: &Path, out_dir: &Path) {
             let invoice_buyer = invoice.map_or(Data::Empty, |invoice| invoice.buyer.clone());
             if !spec.appliance {
                 assert_eq!(text(actual(buyer)), text(&invoice_buyer), "{}", at(buyer));
+                let store = "门店名称/县域编码";
+                assert_eq!(
+                    text(actual(store)),
+                    text(source.get(store)),
+                    "{}",
+                    at(store)
+                );
                 continue;
             }
             let expected = if blank(source.get(buyer)) {
@@ -380,6 +387,7 @@ fn assert_ledgers(input: &Path, out_dir: &Path) {
 struct LedgerSpec {
     name: &'static str,
     file_suffix: &'static str,
+    short_file_suffix: &'static str,
     merchant: &'static str,
     appliance: bool,
     invoice_field: &'static str,
@@ -395,6 +403,7 @@ const LEDGERS: [LedgerSpec; 2] = [
     LedgerSpec {
         name: "家电台账",
         file_suffix: "年家电类以旧换新补贴明细已经回款下发.xlsx",
+        short_file_suffix: "年以旧换新补贴明细.xlsx",
         merchant: "89813015722APT1",
         appliance: true,
         invoice_field: "发票号",
@@ -418,15 +427,23 @@ const LEDGERS: [LedgerSpec; 2] = [
     LedgerSpec {
         name: "数码台账",
         file_suffix: "年数码补贴明细已经回款下发.xlsx",
+        short_file_suffix: "年数码补贴明细.xlsx",
         merchant: "89813014812B06R",
         appliance: false,
         invoice_field: "发票号码",
-        text_columns: &["序号", "商户订单号", "参考号", "发票号码"],
+        text_columns: &[
+            "序号",
+            "商户订单号",
+            "参考号",
+            "发票号码",
+            "门店名称/县域编码",
+        ],
         other_amount_columns: &["销售金额"],
         fields: &[
             ("商户编号", &["商户编号", "经销商编号"]),
             ("拨付批次", &["拨付批次"]),
             ("序号", &["序号"]),
+            ("门店名称/县域编码", &["门店名称/县域编码"]),
             ("商户订单号", &["商户订单号"]),
             ("补贴金额", &["补贴金额", "补贴销售金额"]),
             ("发票号码", &["发票号码"]),
@@ -482,12 +499,24 @@ fn files_matching(input: &Path, matches: impl Fn(&str) -> bool) -> Vec<PathBuf> 
 
 /// 最新年份源文件中的本店记录：按工作表及行顺序读取，再按拨付批次首次出现的顺序稳定分组。
 fn ledger_source_rows(spec: &LedgerSpec, input: &Path) -> Vec<SourceRow> {
-    let path = files_matching(input, |name| {
-        name.strip_suffix(spec.file_suffix)
-            .is_some_and(|year| year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()))
-    })
-    .pop()
-    .unwrap_or_else(|| panic!("{} 缺少补贴明细源文件", spec.name));
+    let path = files_matching(input, |name| !name.starts_with("~$"))
+        .into_iter()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?;
+            let year = name
+                .strip_suffix(spec.file_suffix)
+                .or_else(|| name.strip_suffix(spec.short_file_suffix))?;
+            if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((
+                (year.parse::<u32>().ok()?, name.ends_with(spec.file_suffix)),
+                path,
+            ))
+        })
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, path)| path)
+        .unwrap_or_else(|| panic!("{} 缺少补贴明细源文件", spec.name));
     let mut book = open_workbook_auto(path).unwrap();
     let mut groups: Vec<(String, Vec<SourceRow>)> = Vec::new();
     for sheet in book.sheet_names() {

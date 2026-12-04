@@ -347,7 +347,7 @@ fn build_invoice_anomaly_sheet(
     write_detail_section(&mut sheet, section)
 }
 
-/// 报表规则第4.6节：固定品牌组横向展开三项累计金额，单行数据。
+/// 报表规则第4.6节：固定品牌组横向展开四项累计金额，单行数据。
 fn build_occurrence_sheet(
     wb: &mut Workbook,
     s: &StylePool,
@@ -604,9 +604,9 @@ mod status_tests {
         let mut book = open_workbook_auto(&path).unwrap();
         assert_eq!(book.sheet_names()[5], "国补发生情况");
         let occurrence = book.worksheet_range("国补发生情况").unwrap();
-        assert_eq!(occurrence.end(), Some((5, 38)));
+        assert_eq!(occurrence.end(), Some((5, 51)));
         let groups: Vec<_> = (0..13)
-            .map(|i| cell_to_string(occurrence.get_value((3, i * 3)).unwrap()))
+            .map(|i| cell_to_string(occurrence.get_value((3, i * 4)).unwrap()))
             .collect();
         assert_eq!(
             groups,
@@ -626,22 +626,24 @@ mod status_tests {
                 "小米（新业务）"
             ]
         );
-        for col in 0..39 {
-            let metric = ["使用金额", "已回款", "未回款"][col as usize % 3];
+        for col in 0..52 {
+            let metric = ["使用金额", "已回款", "未回款", "其中：未上传"][col as usize % 4];
             assert_eq!(
                 cell_to_string(occurrence.get_value((4, col)).unwrap()),
                 metric
             );
         }
-        // 海尔系在 A–C，无数据的美的系为 0，史密斯（第9组）为负数。
+        // 海尔系在 A–D，无数据的美的系为 0，史密斯（第9组）的未上传金额为负数。
         for (col, value) in [
             (0, 100.5),
             (1, 100.5),
             (2, 0.0),
             (3, 0.0),
-            (24, -40.0),
-            (25, 0.0),
-            (26, -40.0),
+            (7, 0.0),
+            (32, -40.0),
+            (33, 0.0),
+            (34, -40.0),
+            (35, -40.0),
         ] {
             assert_eq!(
                 occurrence.get_value((5, col)),
@@ -650,15 +652,15 @@ mod status_tests {
             );
         }
         let xml = zip_entry(&path, "xl/worksheets/sheet6.xml");
-        for merge in ["A1:AM1", "A2:AM2", "A4:C4", "AK4:AM4"] {
+        for merge in ["A1:AZ1", "A2:AZ2", "A4:D4", "AW4:AZ4"] {
             assert!(
                 xml.contains(&format!("<mergeCell ref=\"{merge}\"/>")),
                 "{merge}"
             );
         }
-        assert!(xml.contains("<cols><col min=\"1\" max=\"39\" width=\"16.7109375\""));
+        assert!(xml.contains("<cols><col min=\"1\" max=\"52\" width=\"16.7109375\""));
         // 第3行留白。
-        assert!((0..39).all(|col| occurrence.get_value((2, col)) == Some(&Data::Empty)));
+        assert!((0..52).all(|col| occurrence.get_value((2, col)) == Some(&Data::Empty)));
         // 行高 30/22/8/30/30/22；写出时按像素取整，22→21.75、8→8.25。
         for (row, height) in [
             (1, "30"),
@@ -669,7 +671,7 @@ mod status_tests {
             (6, "21.75"),
         ] {
             assert!(
-                xml.contains(&format!("<row r=\"{row}\" spans=\"1:39\" ht=\"{height}\"")),
+                xml.contains(&format!("<row r=\"{row}\" spans=\"1:52\" ht=\"{height}\"")),
                 "row {row}"
             );
         }
@@ -694,7 +696,7 @@ mod status_tests {
             .split("</row>")
             .next()
             .unwrap();
-        assert_eq!(row6.matches("<c ").count(), 39);
+        assert_eq!(row6.matches("<c ").count(), 52);
         for cell in row6.split("<c ").skip(1) {
             let style: usize = cell
                 .split("s=\"")

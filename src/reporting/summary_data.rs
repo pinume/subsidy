@@ -382,11 +382,11 @@ const OCCURRENCE_GROUPS: [(&str, &str, Option<&str>); 13] = [
     ("小米（新业务）", "小米", Some("数码")),
 ];
 
-pub(crate) const OCCURRENCE_METRICS: [&str; 3] = ["使用金额", "已回款", "未回款"];
+pub(crate) const OCCURRENCE_METRICS: [&str; 4] = ["使用金额", "已回款", "未回款", "其中：未上传"];
 
-/// 国补发生情况：固定品牌组的全量累计使用金额与已回款金额（含退货正负）。
+/// 国补发生情况：固定品牌组的累计使用金额、已回款与未上传金额。
 pub(crate) struct BrandOccurrence {
-    totals: [(Decimal, Decimal); OCCURRENCE_GROUPS.len()],
+    totals: [(Decimal, Decimal, Decimal); OCCURRENCE_GROUPS.len()],
 }
 
 impl BrandOccurrence {
@@ -396,7 +396,7 @@ impl BrandOccurrence {
         let brand_idx = h.require("品牌", "销售用券情况统计.xlsx")?;
         let sub_idx = h.require("补贴额", "销售用券情况统计.xlsx")?;
         let remark_idx = h.require("备注", "销售用券情况统计.xlsx")?;
-        let mut totals = [(Decimal::ZERO, Decimal::ZERO); OCCURRENCE_GROUPS.len()];
+        let mut totals = [(Decimal::ZERO, Decimal::ZERO, Decimal::ZERO); OCCURRENCE_GROUPS.len()];
         for row in &sales[1..] {
             let (cat, brand) = (
                 cell_to_string(&row[cat_idx]),
@@ -409,20 +409,26 @@ impl BrandOccurrence {
                 continue;
             };
             let amount = cell_to_decimal(&row[sub_idx]).unwrap_or(Decimal::ZERO);
-            totals[group].0 += amount;
-            if cell_to_string(&row[remark_idx]) == "已回款" {
-                totals[group].1 += amount;
+            let (used, paid, unuploaded) = &mut totals[group];
+            *used += amount;
+            match cell_to_string(&row[remark_idx]).as_str() {
+                "已回款" => *paid += amount,
+                "未上传" => *unuploaded += amount,
+                _ => {}
             }
         }
         Ok(Self { totals })
     }
 
-    /// 按展示顺序返回（表头，[使用金额，已回款，未回款]）。
-    pub fn brand_groups(&self) -> impl Iterator<Item = (&'static str, [Decimal; 3])> + '_ {
-        OCCURRENCE_GROUPS
-            .iter()
-            .zip(&self.totals)
-            .map(|((label, _, _), &(used, paid))| (*label, [used, paid, used - paid]))
+    /// 按展示顺序返回（表头，[使用金额，已回款，未回款，其中：未上传]）。
+    pub fn brand_groups(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, [Decimal; OCCURRENCE_METRICS.len()])> + '_ {
+        OCCURRENCE_GROUPS.iter().zip(&self.totals).map(
+            |((label, _, _), &(used, paid, unuploaded))| {
+                (*label, [used, paid, used - paid, unuploaded])
+            },
+        )
     }
 }
 
@@ -771,8 +777,9 @@ mod tests {
         let input = sales(&[
             &["冰箱", "海尔", "100.50", "1", "已回款"],
             &["洗衣机", "海尔", "20", "1", "待审核"],
+            &["洗衣机", "海尔", "12.50", "1", "未上传"],
             &["空调", "格力", "30", "1", "已回款"],
-            &["冰箱", "格力", "999", "1", "已回款"],
+            &["冰箱", "格力", "999", "1", "未上传"],
             &["彩电", "创维", "50", "1", "退货-原单"],
             &["彩电", "创维", "-50", "-1", "退货-退单"],
             &["数码", "华为", "10", "1", "已回款"],
@@ -787,17 +794,21 @@ mod tests {
             .collect();
         assert_eq!(groups.len(), 13);
         let d = |cents: i64| Decimal::new(cents, 2);
-        let expect = |label: &str, used: i64, paid: i64, unpaid: i64| {
+        let expect = |label: &str, used: i64, paid: i64, unpaid: i64, unuploaded: i64| {
             let (_, values) = groups.iter().find(|(name, _)| *name == label).unwrap();
-            assert_eq!(*values, [d(used), d(paid), d(unpaid)], "{label}");
+            assert_eq!(
+                *values,
+                [d(used), d(paid), d(unpaid), d(unuploaded)],
+                "{label}"
+            );
         };
-        expect("海尔系", 12050, 10050, 2000);
-        expect("格力空调", 3000, 3000, 0);
-        expect("创维电视", 0, 0, 0);
-        expect("华为（数码+新业务）", 1000, 1000, 0);
-        expect("史密斯", 0, 4000, -4000);
-        expect("小米（新业务）", 0, 0, 0);
-        for (label, [used, paid, unpaid]) in &groups {
+        expect("海尔系", 13300, 10050, 3250, 1250);
+        expect("格力空调", 3000, 3000, 0, 0);
+        expect("创维电视", 0, 0, 0, 0);
+        expect("华为（数码+新业务）", 1000, 1000, 0, 0);
+        expect("史密斯", 0, 4000, -4000, -4000);
+        expect("小米（新业务）", 0, 0, 0, 0);
+        for (label, [used, paid, unpaid, _]) in &groups {
             assert_eq!(*used, paid + unpaid, "{label}");
         }
     }
