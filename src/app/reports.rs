@@ -24,37 +24,37 @@ pub(super) fn run_all(input: &Path, cleaned: &Path) -> bool {
         ),
         ("26年国补门店财务统筹表", finance_wb::generate_with_inputs),
     ] {
-        all_ok &= attempt(stem, || {
-            validate_output_dir(input)?;
-            generate_and_publish(stem, &output, |path| {
-                let inputs = common_inputs
-                    .get_or_init(|| CommonInputs::load(cleaned))
-                    .as_ref()
-                    .map_err(Clone::clone)?;
-                generator(cleaned, path, inputs)
-            })
+        all_ok &= attempt(input, &output, stem, |path| {
+            let inputs = common_inputs
+                .get_or_init(|| CommonInputs::load(cleaned))
+                .as_ref()
+                .map_err(Clone::clone)?;
+            generator(cleaned, path, inputs)
         });
     }
     // 台账直接读取原始数据，不依赖本次清洗结果。
     let mut ledgers = LedgerBatch::new(input);
-    all_ok &= attempt("家电台账", || {
-        validate_output_dir(input)?;
-        generate_and_publish("家电台账", &output, |path| {
-            ledgers.generate_appliance(path)
-        })
+    all_ok &= attempt(input, &output, "家电台账", |path| {
+        ledgers.generate_appliance(path)
     });
-    all_ok &= attempt("数码台账", || {
-        validate_output_dir(input)?;
-        generate_and_publish("数码台账", &output, |path| {
-            ledgers.generate_digital(path)
-        })
+    all_ok &= attempt(input, &output, "数码台账", |path| {
+        ledgers.generate_digital(path)
     });
     all_ok
 }
 
 /// 隔离单份报表的失败与 panic，打印结果；成功（含告警）时返回 `true`。
-fn attempt(stem: &str, run: impl FnOnce() -> Result<Vec<String>, ProcessError>) -> bool {
-    let result = panic::catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|payload| {
+fn attempt(
+    input: &Path,
+    output: &Path,
+    stem: &str,
+    generator: impl FnOnce(&Path) -> Result<Vec<String>, String>,
+) -> bool {
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        validate_output_dir(input)?;
+        generate_and_publish(stem, output, generator)
+    }))
+    .unwrap_or_else(|payload| {
         Err(ProcessError::Read(format!(
             "报表处理过程中发生程序内部错误：{}",
             super::runner::panic_message(payload.as_ref())

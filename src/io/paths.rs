@@ -59,22 +59,40 @@ pub fn resolve_input_dir(raw: &str) -> Result<PathBuf, ProcessError> {
     Ok(absolute)
 }
 
-/// 列出`输入目录`直接包含的 `.xlsx` 文件，不递归，排除 `~$` 开头的临时文件。
-pub fn list_xlsx_files(dir: &Path) -> Result<Vec<PathBuf>, ProcessError> {
+const EXCEL_EXTENSIONS: [&str; 2] = ["xlsx", "xls"];
+
+pub(crate) fn excel_stem(name: &str) -> Option<&str> {
+    let (stem, extension) = name.rsplit_once('.')?;
+    EXCEL_EXTENSIONS.contains(&extension).then_some(stem)
+}
+
+pub(crate) fn find_excel_file(dir: &Path, stem: &str) -> Result<PathBuf, ProcessError> {
+    EXCEL_EXTENSIONS
+        .map(|ext| dir.join(format!("{stem}.{ext}")))
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| ProcessError::NoInput {
+            pattern: format!("{stem}.xlsx 或 {stem}.xls"),
+        })
+}
+
+/// 列出输入目录直接包含的 Excel 文件，排除临时文件，同名时优先取 .xlsx。
+pub(crate) fn list_excel_files(dir: &Path) -> Result<Vec<PathBuf>, ProcessError> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         #[cfg(test)]
         super::publisher::fault("directory-entry")?;
         let path = entry?.path();
-        if path.is_file()
-            && path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| !name.starts_with("~$"))
-            && path.extension().is_some_and(|ext| ext == "xlsx")
-        {
-            files.push(path);
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("~$") || excel_stem(name).is_none() || !path.is_file() {
+            continue;
         }
+        if name.ends_with(".xls") && path.with_extension("xlsx").is_file() {
+            continue;
+        }
+        files.push(path);
     }
     Ok(files)
 }
@@ -211,21 +229,33 @@ mod tests {
     }
 
     #[test]
-    fn list_xlsx_files_filters_by_extension_and_temp_prefix() {
-        let dir = scratch_dir("list-xlsx");
+    fn excel_discovery_accepts_both_formats_and_prefers_xlsx() {
+        let dir = scratch_dir("list-excel");
         std::fs::write(dir.join("发票_20260914.xlsx"), b"x").unwrap();
         std::fs::write(dir.join("~$发票_20260914.xlsx"), b"x").unwrap();
         std::fs::write(dir.join("说明.txt"), b"x").unwrap();
         std::fs::create_dir(dir.join("子目录.xlsx")).unwrap();
 
-        let mut files: Vec<String> = list_xlsx_files(&dir)
+        std::fs::write(dir.join("发票_20260914.xls"), b"x").unwrap();
+        std::fs::write(dir.join("发票_20260915.xls"), b"x").unwrap();
+        std::fs::write(dir.join("~$发票_20260915.xls"), b"x").unwrap();
+
+        let mut files: Vec<String> = list_excel_files(&dir)
             .unwrap()
             .into_iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         files.sort();
 
-        assert_eq!(files, vec!["发票_20260914.xlsx".to_string()]);
+        assert_eq!(files, ["发票_20260914.xlsx", "发票_20260915.xls"]);
+        assert_eq!(
+            find_excel_file(&dir, "发票_20260914").unwrap(),
+            dir.join("发票_20260914.xlsx")
+        );
+        assert_eq!(
+            find_excel_file(&dir, "发票_20260915").unwrap(),
+            dir.join("发票_20260915.xls")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -282,12 +312,12 @@ mod tests {
         std::fs::write(dir.join("source.xlsx"), b"source").unwrap();
         super::super::publisher::inject(&[("directory-entry", false)]);
         assert!(
-            list_xlsx_files(&dir)
+            list_excel_files(&dir)
                 .unwrap_err()
                 .to_string()
                 .contains("directory-entry")
         );
-        assert_eq!(list_xlsx_files(&dir).unwrap().len(), 1);
+        assert_eq!(list_excel_files(&dir).unwrap().len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

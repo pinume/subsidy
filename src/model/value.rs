@@ -13,3 +13,12 @@ pub enum Value {
     Date(NaiveDate),
     DateTime(NaiveDateTime),
 }
+
+impl Value {
+    pub(crate) fn text_or_empty(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            _ => "",
+        }
+    }
+}

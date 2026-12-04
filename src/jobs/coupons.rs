@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use rust_decimal::Decimal;
 
+use crate::io::paths::find_excel_file;
 use crate::io::xlsx_reader::{RawCell, SheetGrid, open_sheets};
 use crate::model::{Column, ColumnType, Fill, ProcessError, Row, Table, Value};
 use crate::utils::{numbers, text};
@@ -12,12 +13,16 @@ use crate::utils::{numbers, text};
 use super::uploaded::{self, UploadKey, UploadStatusIndex};
 use super::{
     Category, Job, MatchStats, MultiValueIndex, PipelineContext, PriorityOutcome,
-    build_match_doc_no, cell_amount, cell_text, data_error, parse_date_field, text_value,
+    build_match_doc_no, cell_amount, cell_text, data_error, parse_date_field, required_columns,
+    text_value,
 };
 
+const SOURCE_STEM: &str = "销售用券情况统计";
+#[cfg(test)]
 const FILE_NAME: &str = "销售用券情况统计.xlsx";
 const TITLE: &str = "销售用券情况统计";
 
+#[cfg(test)]
 const SOURCE_HEADERS: [&str; 28] = [
     "供应商",
     "原始供应商",
@@ -49,14 +54,65 @@ const SOURCE_HEADERS: [&str; 28] = [
     "合计",
 ];
 
-// 源表列位置（1 基）。
+// 测试夹具的源表列位置（1 基）。
+#[cfg(test)]
 const COL_DOC_NO: u32 = 3;
+#[cfg(test)]
 const COL_DOC_DATE: u32 = 4;
+#[cfg(test)]
 const COL_PRODUCT_NAME: u32 = 6;
+#[cfg(test)]
 const COL_BRAND: u32 = 8;
+#[cfg(test)]
 const COL_FINANCE_CATEGORY: u32 = 15;
+#[cfg(test)]
 const COL_SUMMARY: u32 = 18;
+#[cfg(test)]
 const COL_TOTAL: u32 = 28;
+
+struct SourceColumns {
+    doc_no: u32,
+    doc_date: u32,
+    product_name: u32,
+    brand: u32,
+    finance_category: u32,
+    summary: u32,
+    total: u32,
+}
+
+impl SourceColumns {
+    fn from_header(header: &[String]) -> Result<Self, String> {
+        let [
+            doc_no,
+            doc_date,
+            product_name,
+            brand,
+            finance_category,
+            summary,
+            total,
+        ] = required_columns(
+            header,
+            [
+                "单据号",
+                "单据日期",
+                "商品名称",
+                "品牌",
+                "财务大类",
+                "明细摘要",
+                "合计",
+            ],
+        )?;
+        Ok(Self {
+            doc_no,
+            doc_date,
+            product_name,
+            brand,
+            finance_category,
+            summary,
+            total,
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct CouponRecord {
@@ -91,17 +147,12 @@ impl Job for CouponsJob {
     ) -> Result<Table, ProcessError> {
         // 10.1 节：先校验本任务自身输入文件的结构，再进入依赖外部数据源的字段生成步骤，
         // 确保输入文件本身的问题不会被外部依赖缺失的错误提示掩盖。
-        let path = input_dir.join(FILE_NAME);
-        if !path.is_file() {
-            return Err(ProcessError::NoInput {
-                pattern: FILE_NAME.to_string(),
-            });
-        }
-
+        let path = find_excel_file(input_dir, SOURCE_STEM)?;
+        let file = path.file_name().unwrap().to_string_lossy();
         let sheets = open_sheets(&path)?;
         if sheets.len() != 1 {
             return Err(ProcessError::Structure {
-                file: FILE_NAME.to_string(),
+                file: file.to_string(),
                 sheet: String::new(),
                 detail: format!("工作表数量异常：应为 1 个，实际为 {} 个", sheets.len()),
             });
@@ -109,31 +160,33 @@ impl Job for CouponsJob {
         let sheet = &sheets[0];
         let sheet_name = sheet.name().to_string();
 
-        let title = sheet.cell(1, 1).to_string();
-        if title != TITLE {
+        if !sheet.row_texts(1).iter().any(|value| value == TITLE) {
             return Err(ProcessError::Structure {
-                file: FILE_NAME.to_string(),
+                file: file.to_string(),
                 sheet: sheet_name,
-                detail: format!("第1行第1列应为“{TITLE}”，实际为“{title}”"),
+                detail: format!("第1行缺少“{TITLE}”标题"),
             });
         }
 
-        let header = sheet.row_texts(2);
-        if !header.iter().map(String::as_str).eq(SOURCE_HEADERS) {
-            return Err(ProcessError::Structure {
-                file: FILE_NAME.to_string(),
-                sheet: sheet_name,
-                detail: "第2行表头与规定的28个字段不一致".to_string(),
-            });
-        }
+        let columns = SourceColumns::from_header(&sheet.row_texts(2)).map_err(|detail| {
+            ProcessError::Structure {
+                file: file.to_string(),
+                sheet: sheet_name.clone(),
+                detail: format!("第2行表头：{detail}"),
+            }
+        })?;
 
         let last_row = sheet.last_value_row().unwrap_or(2);
-        let total_marker = sheet.cell(last_row, 1).to_string();
-        if total_marker != "合计" {
+        if last_row < 3
+            || !sheet
+                .row_texts(last_row)
+                .iter()
+                .any(|value| value == "合计")
+        {
             return Err(ProcessError::Structure {
-                file: FILE_NAME.to_string(),
+                file: file.to_string(),
                 sheet: sheet_name,
-                detail: format!("最后一个实际有值行第1列应为“合计”，实际为“{total_marker}”"),
+                detail: "最后一个实际有值行缺少“合计”标记".to_string(),
             });
         }
 
@@ -155,7 +208,7 @@ impl Job for CouponsJob {
 
         let mut records = Vec::new();
         for row in 3..last_row {
-            records.push(read_row(sheet, row, FILE_NAME, &sheet_name)?);
+            records.push(read_row(sheet, &columns, row, &file, &sheet_name)?);
         }
 
         let mut reconciler = SalesCouponReconciler::new(
@@ -202,6 +255,7 @@ fn parse_subsidy(
 
 fn read_row(
     sheet: &SheetGrid,
+    columns: &SourceColumns,
     row: u32,
     file: &str,
     sheet_name: &str,
@@ -213,19 +267,19 @@ fn read_row(
     };
 
     Ok(CouponRecord {
-        doc_no: text_at(COL_DOC_NO, "单据号")?,
+        doc_no: text_at(columns.doc_no, "单据号")?,
         doc_date: parse_date_field(
-            &sheet.cell(row, COL_DOC_DATE),
+            &sheet.cell(row, columns.doc_date),
             "单据日期",
             file,
             sheet_name,
             row,
         )?,
-        product_name: text_at(COL_PRODUCT_NAME, "商品名称")?,
-        brand: text_at(COL_BRAND, "品牌")?,
-        finance_category: text_at(COL_FINANCE_CATEGORY, "财务大类")?,
-        subsidy: parse_subsidy(&sheet.cell(row, COL_TOTAL), file, sheet_name, row)?,
-        summary: text_at(COL_SUMMARY, "明细摘要")?,
+        product_name: text_at(columns.product_name, "商品名称")?,
+        brand: text_at(columns.brand, "品牌")?,
+        finance_category: text_at(columns.finance_category, "财务大类")?,
+        subsidy: parse_subsidy(&sheet.cell(row, columns.total), file, sheet_name, row)?,
+        summary: text_at(columns.summary, "明细摘要")?,
     })
 }
 
@@ -446,12 +500,11 @@ fn reference_outcome(summary: &str, authority: &HashSet<String>) -> PriorityOutc
         outcome => return outcome,
     }
     PriorityOutcome::resolve(
-        maximal_digit_runs(summary)
-            .into_iter()
-            .filter(|(start, end)| end - start == 11)
-            .map(|(start, end)| format!("{}N", &summary[start..end]))
-            .filter(|candidate| authority.contains(candidate))
-            .collect::<Vec<_>>(),
+        summary
+            .split(|ch: char| !ch.is_ascii_digit())
+            .filter(|digits| digits.len() == 11)
+            .map(|digits| format!("{digits}N"))
+            .filter(|candidate| authority.contains(candidate)),
     )
 }
 
@@ -461,31 +514,15 @@ fn reference_pattern() -> &'static Regex {
 }
 
 /// 第 1 级：原样提取完整`[0-9]{11}N`片段，前后不得紧邻数字或字母。
-fn as_is_hits(summary: &str, authority: &HashSet<String>) -> Vec<String> {
+fn as_is_hits<'a>(
+    summary: &'a str,
+    authority: &'a HashSet<String>,
+) -> impl Iterator<Item = &'a str> {
     reference_pattern()
         .find_iter(summary)
-        .filter(|m| text::has_isolated_boundaries(summary, m.start(), m.end()))
-        .map(|m| m.as_str().to_string())
-        .filter(|candidate| authority.contains(candidate))
-        .collect()
-}
-
-/// 字节级扫描，返回所有连续 ASCII 数字片段的字节范围（Chinese 字符不会被误判）。
-fn maximal_digit_runs(text: &str) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let mut runs = Vec::new();
-    let mut start = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b.is_ascii_digit() {
-            start.get_or_insert(i);
-        } else if let Some(s) = start.take() {
-            runs.push((s, i));
-        }
-    }
-    if let Some(s) = start {
-        runs.push((s, bytes.len()));
-    }
-    runs
+        .filter(move |m| text::has_isolated_boundaries(summary, m.start(), m.end()))
+        .map(|m| m.as_str())
+        .filter(move |&candidate| authority.contains(candidate))
 }
 
 #[cfg(test)]
@@ -614,13 +651,21 @@ mod tests {
     fn as_is_hits_requires_isolated_match_in_authority() {
         let authority = authority_of(&["16867252734N"]);
         assert_eq!(
-            as_is_hits("摘要16867252734N末尾", &authority),
-            vec!["16867252734N".to_string()]
+            as_is_hits("摘要16867252734N末尾", &authority).collect::<Vec<_>>(),
+            ["16867252734N"]
         );
         // 紧邻的后续数字使其成为更长数字串的一部分，不得原样提取。
-        assert!(as_is_hits("摘要16867252734N9末尾", &authority).is_empty());
+        assert!(
+            as_is_hits("摘要16867252734N9末尾", &authority)
+                .next()
+                .is_none()
+        );
         // 格式正确但不在权威校验集中的值不得输出。
-        assert!(as_is_hits("摘要99999999999N末尾", &authority).is_empty());
+        assert!(
+            as_is_hits("摘要99999999999N末尾", &authority)
+                .next()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1550,7 +1595,9 @@ mod tests {
         // 不得让外部依赖缺失的错误抢先出现，掩盖了真正的问题（本文件根本不存在）。
         let error = CouponsJob.run(&dir).unwrap_err();
         match error {
-            ProcessError::NoInput { pattern } => assert_eq!(pattern, FILE_NAME),
+            ProcessError::NoInput { pattern } => {
+                assert_eq!(pattern, "销售用券情况统计.xlsx 或 销售用券情况统计.xls")
+            }
             other => panic!("expected NoInput for {FILE_NAME}, got {other:?}"),
         }
 

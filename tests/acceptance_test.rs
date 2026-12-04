@@ -241,8 +241,8 @@ fn real_dataset_invariants() {
     for entry in std::fs::read_dir(&input).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if name.starts_with("发票_") && name.ends_with(".xlsx") {
-            std::fs::rename(&path, path.with_extension("xlsx.bak")).unwrap();
+        if name.starts_with("发票_") && (name.ends_with(".xlsx") || name.ends_with(".xls")) {
+            std::fs::rename(&path, path.with_file_name(format!("{name}.bak"))).unwrap();
         }
     }
     let result = run_cli(&root);
@@ -404,8 +404,8 @@ struct LedgerSpec {
 const LEDGERS: [LedgerSpec; 2] = [
     LedgerSpec {
         name: "家电台账",
-        file_suffix: "年家电类以旧换新补贴明细已经回款下发.xlsx",
-        short_file_suffix: "年以旧换新补贴明细.xlsx",
+        file_suffix: "年家电类以旧换新补贴明细已经回款下发",
+        short_file_suffix: "年以旧换新补贴明细",
         merchant: "89813015722APT1",
         appliance: true,
         invoice_field: "发票号",
@@ -428,8 +428,8 @@ const LEDGERS: [LedgerSpec; 2] = [
     },
     LedgerSpec {
         name: "数码台账",
-        file_suffix: "年数码补贴明细已经回款下发.xlsx",
-        short_file_suffix: "年数码补贴明细.xlsx",
+        file_suffix: "年数码补贴明细已经回款下发",
+        short_file_suffix: "年数码补贴明细",
         merchant: "89813014812B06R",
         appliance: false,
         invoice_field: "发票号码",
@@ -493,7 +493,19 @@ fn files_matching(input: &Path, matches: impl Fn(&str) -> bool) -> Vec<PathBuf> 
     let mut files: Vec<_> = std::fs::read_dir(input)
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .filter(|path| matches(&path.file_name().unwrap().to_string_lossy()))
+        .filter(|path| {
+            let Some(stem) = path.file_stem().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            path.is_file()
+                && !stem.starts_with("~$")
+                && matches(stem)
+                && match path.extension().and_then(|ext| ext.to_str()) {
+                    Some("xlsx") => true,
+                    Some("xls") => !path.with_extension("xlsx").is_file(),
+                    _ => false,
+                }
+        })
         .collect();
     files.sort();
     files
@@ -501,10 +513,10 @@ fn files_matching(input: &Path, matches: impl Fn(&str) -> bool) -> Vec<PathBuf> 
 
 /// 最新年份源文件中的本店记录：按工作表及行顺序读取，再按拨付批次首次出现的顺序稳定分组。
 fn ledger_source_rows(spec: &LedgerSpec, input: &Path) -> Vec<SourceRow> {
-    let path = files_matching(input, |name| !name.starts_with("~$"))
+    let path = files_matching(input, |_| true)
         .into_iter()
         .filter_map(|path| {
-            let name = path.file_name()?.to_str()?;
+            let name = path.file_stem()?.to_str()?;
             let year = name
                 .strip_suffix(spec.file_suffix)
                 .or_else(|| name.strip_suffix(spec.short_file_suffix))?;
@@ -576,7 +588,6 @@ struct SourceInvoice {
 fn source_invoices(input: &Path) -> HashMap<String, SourceInvoice> {
     let path = files_matching(input, |name| {
         name.strip_prefix("发票_")
-            .and_then(|rest| rest.strip_suffix(".xlsx"))
             .is_some_and(|date| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
     })
     .pop()
@@ -610,9 +621,7 @@ fn source_invoices(input: &Path) -> HashMap<String, SourceInvoice> {
 /// 家电已上传原始工作簿：订单号 → 各不同非空检索参考号及其首个源位置。
 fn source_references(input: &Path) -> HashMap<String, BTreeMap<String, String>> {
     let mut references: HashMap<String, BTreeMap<String, String>> = HashMap::new();
-    for path in files_matching(input, |name| {
-        name.starts_with("MER_89813015722APT1_") && name.ends_with(".xlsx")
-    }) {
+    for path in files_matching(input, |name| name.starts_with("MER_89813015722APT1_")) {
         let file = path.file_name().unwrap().to_string_lossy().into_owned();
         let mut book = open_workbook_auto(&path).unwrap();
         for sheet in book.sheet_names() {

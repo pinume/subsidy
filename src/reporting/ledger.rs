@@ -149,8 +149,9 @@ impl<'a> LedgerBatch<'a> {
         if let Some(target) = ledger.fields.iter().position(|f| *f == "品牌品类") {
             let [name, category] = ["商品名称", "编码品类"].map(|f| position(ledger, f));
             for row in &mut rows {
-                row[target] = brand_category(text_of(&row[name]), text_of(&row[category]))
-                    .map_or(Value::Empty, Value::Text);
+                row[target] =
+                    brand_category(row[name].text_or_empty(), row[category].text_or_empty())
+                        .map_or(Value::Empty, Value::Text);
             }
         }
         fill_references(ledger, &mut rows, self.input_dir)?;
@@ -215,10 +216,10 @@ fn read_rows(
     for row in &rows {
         let next = first_seen.len();
         first_seen
-            .entry(text_of(&row[batch]).trim().to_string())
+            .entry(row[batch].text_or_empty().trim().to_string())
             .or_insert(next);
     }
-    rows.sort_by_key(|row| first_seen[text_of(&row[batch]).trim()]);
+    rows.sort_by_key(|row| first_seen[row[batch].text_or_empty().trim()]);
     Ok(rows)
 }
 
@@ -247,13 +248,6 @@ fn cell_value(field: &str, cell: &RawCell) -> Value {
             |ratio| ratio.map_or(Value::Empty, Value::Ratio),
         ),
         _ => jobs::text_value(jobs::cell_text(cell).unwrap_or_else(|_| cell.to_string())),
-    }
-}
-
-fn text_of(value: &Value) -> &str {
-    match value {
-        Value::Text(text) => text,
-        _ => "",
     }
 }
 
@@ -378,7 +372,7 @@ fn fill_references(
         uploaded::appliance_references_by_order(input_dir).map_err(|e| e.to_string())?;
     let order = position(ledger, "商户订单号");
     for row in rows.iter_mut().filter(|row| is_blank(&row[target])) {
-        if let Some(reference) = references.get(text_of(&row[order]).trim()) {
+        if let Some(reference) = references.get(row[order].text_or_empty().trim()) {
             row[target] = Value::Text(reference.clone());
         }
     }

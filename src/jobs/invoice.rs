@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::NaiveDate;
 
-use crate::io::paths::list_xlsx_files;
+use crate::io::paths::{excel_stem, list_excel_files};
 use crate::io::xlsx_reader::open_sheets;
 use crate::model::{Column, ColumnType, Fill, ProcessError, Row, Table, Value};
 use crate::utils::product::normalize_invoice_brand;
@@ -11,9 +11,10 @@ use crate::utils::{dates, doc_no};
 
 use super::{
     Category, Job, MultiValueIndex, PipelineContext, amount_value, cell_amount, cell_text,
-    data_error, parse_datetime_field, pick_unique_latest, text_value,
+    data_error, parse_datetime_field, pick_unique_latest, required_columns, text_value,
 };
 
+#[cfg(test)]
 pub(crate) const SOURCE_HEADERS: [&str; 30] = [
     "订单号",
     "创建时间",
@@ -74,9 +75,9 @@ pub(crate) struct InvoiceRecord {
     pub match_doc_no: Value,
 }
 
-/// 文件名须完整符合`发票_yyyymmdd.xlsx`；返回 8 位数字部分。
+/// 文件名须完整符合`发票_yyyymmdd`及支持的扩展名；返回 8 位数字部分。
 fn invoice_date_digits(name: &str) -> Option<&str> {
-    let digits = name.strip_prefix("发票_")?.strip_suffix(".xlsx")?;
+    let digits = excel_stem(name)?.strip_prefix("发票_")?;
     (digits.len() == 8 && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
 }
 
@@ -84,7 +85,7 @@ fn invoice_date_digits(name: &str) -> Option<&str> {
 fn select_latest_file(input_dir: &Path) -> Result<PathBuf, ProcessError> {
     let mut dated: Vec<(PathBuf, NaiveDate)> = Vec::new();
 
-    for path in list_xlsx_files(input_dir)? {
+    for path in list_excel_files(input_dir)? {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -105,7 +106,7 @@ fn select_latest_file(input_dir: &Path) -> Result<PathBuf, ProcessError> {
 
     if dated.is_empty() {
         return Err(ProcessError::NoInput {
-            pattern: "发票_yyyymmdd.xlsx".to_string(),
+            pattern: "发票_yyyymmdd.xlsx 或 发票_yyyymmdd.xls".to_string(),
         });
     }
 
@@ -470,21 +471,40 @@ pub(crate) fn load_records(input_dir: &Path) -> Result<Vec<InvoiceRecord>, Proce
     let sheet = &sheets[0];
     let sheet_name = sheet.name().to_string();
 
-    let header = sheet.row_texts(6);
-    if !header.iter().map(String::as_str).eq(SOURCE_HEADERS) {
-        return Err(ProcessError::Structure {
-            file: file_name,
-            sheet: sheet_name,
-            detail: format!("第6行表头与规定的30个字段不一致：{header:?}"),
-        });
-    }
+    let [
+        issue_time_col,
+        type_col,
+        number_col,
+        buyer_col,
+        product_col,
+        total_col,
+        remark_col,
+        status_col,
+    ] = required_columns(
+        &sheet.row_texts(6),
+        [
+            "开票时间",
+            "开票类型",
+            "数电发票号码",
+            "购方名称",
+            "主要商品名称",
+            "合计含税金额",
+            "备注信息",
+            "开票状态",
+        ],
+    )
+    .map_err(|detail| ProcessError::Structure {
+        file: file_name.clone(),
+        sheet: sheet_name.clone(),
+        detail: format!("第6行表头：{detail}"),
+    })?;
 
     let last_row = sheet.last_value_row().unwrap_or(0);
 
     let mut records = Vec::new();
     for row in 7..=last_row {
         let issue_time = parse_datetime_field(
-            &sheet.cell(row, 3),
+            &sheet.cell(row, issue_time_col),
             "开票时间",
             &file_name,
             &sheet_name,
@@ -505,19 +525,19 @@ pub(crate) fn load_records(input_dir: &Path) -> Result<Vec<InvoiceRecord>, Proce
             })
         };
 
-        let invoice_type = text_at(4, "开票类型")?;
-        let invoice_no = text_at(9, "数电发票号码")?;
-        let buyer_name = text_at(10, "购方名称")?;
-        let total_cell = sheet.cell(row, 17);
+        let invoice_type = text_at(type_col, "开票类型")?;
+        let invoice_no = text_at(number_col, "数电发票号码")?;
+        let buyer_name = text_at(buyer_col, "购方名称")?;
+        let total_cell = sheet.cell(row, total_col);
         // 仅供台账补空；清洗不读取，无法解析时保留原文，不使清洗失败。
         let total_amount = cell_amount(&total_cell)
             .map(amount_value)
             .unwrap_or_else(|_| Value::Text(total_cell.to_string()));
-        let raw_product_name = text_at(16, "主要商品名称")?;
+        let raw_product_name = text_at(product_col, "主要商品名称")?;
         let product_name = clean_product_name(&raw_product_name);
         let (finance_category, brand) = split_product_name(&product_name);
-        let remark = text_at(21, "备注信息")?;
-        let invoice_status = text_at(28, "开票状态")?;
+        let remark = text_at(remark_col, "备注信息")?;
+        let invoice_status = text_at(status_col, "开票状态")?;
 
         records.push(InvoiceRecord {
             issue_time,

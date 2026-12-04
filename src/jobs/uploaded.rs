@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use rust_decimal::Decimal;
 
-use crate::io::paths::list_xlsx_files;
+use crate::io::paths::{excel_stem, list_excel_files};
 use crate::io::xlsx_reader::{RawCell, SheetGrid, open_sheets};
 use crate::model::{Column, ColumnType, DecimalScale, ProcessError, Row, Table, Value};
 
@@ -15,7 +15,7 @@ use super::{
     cell_text, data_error, resolve_synonym_column, text_value,
 };
 
-/// 前25列两组数据组结构完全相同，按固定列位置读取。
+/// 两组数据共用的前25个输出字段。
 const FRONT_LEN: usize = 25;
 const FIELD_COUNT: usize = 58;
 const TAIL_LEN: usize = FIELD_COUNT - FRONT_LEN;
@@ -76,10 +76,9 @@ const FRONT_COLUMN_TYPES: [ColumnType; FRONT_LEN] = [
     ColumnType::Text, // 是否属于 AI 产品
 ];
 
-const SHARED_FRONT_LEN: usize = 23;
-
 /// 已确认的“自主品类”工作表为 82 列；前 23 列与标准导出相同，`S/N码`和第二个
 /// `图片1`位于不同位置，其他未确认可映射字段保持为空。
+#[cfg(test)]
 const AUTONOMOUS_HEADERS: [&str; 82] = [
     "实时清分UUID",
     "商户号",
@@ -165,9 +164,7 @@ const AUTONOMOUS_HEADERS: [&str; 82] = [
     "是否自提",
 ];
 
-/// 第26列起两组数据组结构不同，且已知存在同一数据组内部的表头变体（如“电脑”工作表），
-/// 因此按名称在“第26列起”的范围内查找，不按固定列号；范围限定可避免与第23列同名的
-/// `图片1`混淆。
+/// 两组数据的专用输出字段，按已确认的源字段名或同义词映射。
 pub(crate) struct TailField {
     name: &'static str,
     ty: ColumnType,
@@ -288,8 +285,6 @@ pub(crate) const DIGITAL_TAIL: [TailField; TAIL_LEN] = [
     tail!("开票日期", ColumnType::Date, ["开票日期"]),
 ];
 
-// 固定列位置（1 基）。
-
 struct UploadedConfig {
     category: Category,
     title: &'static str,
@@ -359,9 +354,9 @@ impl Job for UploadedJob {
     }
 }
 
-/// 文件名须匹配`MER_<商户号>_*.xlsx`。
+/// 文件名须匹配`MER_<商户号>_*`，并使用支持的扩展名。
 fn matches_filename(name: &str, merchant_no: &str) -> bool {
-    name.starts_with(&format!("MER_{merchant_no}_")) && name.ends_with(".xlsx")
+    excel_stem(name).is_some_and(|stem| stem.starts_with(&format!("MER_{merchant_no}_")))
 }
 
 struct ResolvedColumns {
@@ -369,44 +364,54 @@ struct ResolvedColumns {
     tail_columns: Vec<Option<u32>>,
 }
 
-fn validate_front_header(header: &[String]) -> Result<bool, String> {
-    let autonomous = header.iter().map(String::as_str).eq(AUTONOMOUS_HEADERS);
-    if !autonomous
-        && !header
-            .iter()
-            .take(FRONT_LEN)
-            .map(String::as_str)
-            .eq(FRONT_HEADERS)
-    {
-        return Err(format!("第2行前{FRONT_LEN}列表头与规定字段及顺序不一致"));
-    }
-    Ok(autonomous)
+fn is_autonomous_header(header: &[String]) -> bool {
+    [
+        "firstClassCategory",
+        "secondClassCategory",
+        "busClass",
+        "subsideAmt",
+    ]
+    .into_iter()
+    .all(|field| header.iter().any(|name| name == field))
 }
 
-/// 前25列须按固定列位置与名称完全一致；第26列起按名称在其范围内查找（第5.1节：
-/// 数据组内部存在“电脑”等表头变体，不能仅按固定列号映射）。
+/// §5.1：按名称定位字段，两个同名图片列按源表中出现的先后对应。
 fn resolve_columns(sheet: &SheetGrid, config: &UploadedConfig) -> Result<ResolvedColumns, String> {
     let header = sheet.row_texts(2);
-    let autonomous = validate_front_header(&header)?;
-
-    let tail_start = if autonomous {
-        SHARED_FRONT_LEN
-    } else {
-        FRONT_LEN
+    let autonomous = is_autonomous_header(&header);
+    let images: Vec<_> = header
+        .iter()
+        .enumerate()
+        .filter_map(|(index, name)| (name == "图片1").then_some(index as u32 + 1))
+        .collect();
+    let [first_image, second_image] = images.as_slice() else {
+        return Err(format!(
+            "需要两个“图片1”字段，候选列位置（Excel，1基）：{images:?}"
+        ));
     };
-    let tail_domain = &header[tail_start..];
+
+    let mut front_columns = [None; FRONT_LEN];
+    for (column, field) in front_columns.iter_mut().zip(FRONT_HEADERS) {
+        *column = match field {
+            "图片1" => Some(*first_image),
+            "是否属于 AI 产品" if autonomous => None,
+            _ => Some(
+                resolve_synonym_column(&header, &[field], 0)?
+                    .ok_or_else(|| format!("缺少必需字段：{field}"))?,
+            ),
+        };
+    }
     let mut tail_columns = Vec::with_capacity(TAIL_LEN);
     for field in config.tail {
-        let resolved = resolve_synonym_column(tail_domain, field.synonyms, tail_start as u32)?;
+        let resolved = if field.name == "图片1" {
+            Some(*second_image)
+        } else {
+            resolve_synonym_column(&header, field.synonyms, 0)?
+        };
         if resolved.is_none() && field.required && !autonomous {
             return Err(format!("缺少必需字段：{}", field.name));
         }
         tail_columns.push(resolved);
-    }
-    let mut front_columns = std::array::from_fn(|index| Some(index as u32 + 1));
-    if autonomous {
-        front_columns[23] = Some(59); // S/N码
-        front_columns[24] = None; // “是否属于 AI 产品”无已确认对应字段
     }
     Ok(ResolvedColumns {
         front_columns,
@@ -522,7 +527,7 @@ impl UploadStatusIndex {
     /// 已被重新提交取代的旧状态不参与；发票号码可对应多笔交易，不同状态按歧义判定。
     fn from_table(table: &Table) -> Self {
         fn reference_of(row: &Row) -> Option<&str> {
-            Some(value_text(&row.values[VALUE_COL_REFERENCE])).filter(|r| !r.is_empty())
+            Some(row.values[VALUE_COL_REFERENCE].text_or_empty()).filter(|r| !r.is_empty())
         }
         let updated_at = |row: &Row| match row.values[VALUE_COL_UPDATED_AT] {
             Value::DateTime(time) => Some(time),
@@ -531,14 +536,14 @@ impl UploadStatusIndex {
         let mut by_reference = MultiValueIndex::new();
         let mut by_invoice_no = MultiValueIndex::new();
         for row in crate::utils::latest::latest_by_key(&table.rows, reference_of, updated_at) {
-            let status = value_text(&row.values[VALUE_COL_STATUS]);
+            let status = row.values[VALUE_COL_STATUS].text_or_empty();
             if status.is_empty() {
                 continue;
             }
             if let Some(reference) = reference_of(row) {
                 by_reference.insert(reference, status);
             }
-            let invoice_no = value_text(&row.values[VALUE_COL_INVOICE_NO]);
+            let invoice_no = row.values[VALUE_COL_INVOICE_NO].text_or_empty();
             if !invoice_no.is_empty() {
                 by_invoice_no.insert(invoice_no, status);
             }
@@ -581,13 +586,6 @@ pub(super) fn status_indices_in_context(
     ))
 }
 
-fn value_text(value: &Value) -> &str {
-    match value {
-        Value::Text(s) => s.as_str(),
-        _ => "",
-    }
-}
-
 /// 第5.7节：未命中回款明细时，按“交易金额×15%”估算补贴金额并按`cap`封顶；
 /// 交易金额缺失或非数值时无法估算，返回`None`（补贴金额留空，不视为命中回款明细）。
 fn estimate_subsidy(transaction_amount: &Value, cap: Decimal) -> Option<Decimal> {
@@ -613,10 +611,10 @@ fn collect_merchant_files(
     input_dir: &Path,
     merchant_no: &str,
 ) -> Result<Vec<PathBuf>, ProcessError> {
-    let all_xlsx = list_xlsx_files(input_dir)?;
-    for path in &all_xlsx {
+    let all_excel = list_excel_files(input_dir)?;
+    for path in &all_excel {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if let Some(stem) = name.strip_suffix(".xlsx")
+        if let Some(stem) = excel_stem(name)
             && stem.starts_with("MER_")
             && !ALLOWED_MERCHANTS
                 .iter()
@@ -632,7 +630,7 @@ fn collect_merchant_files(
         }
     }
 
-    let mut files: Vec<PathBuf> = all_xlsx
+    let mut files: Vec<PathBuf> = all_excel
         .into_iter()
         .filter(|path| {
             path.file_name()
@@ -654,7 +652,7 @@ pub(crate) fn appliance_references_by_order(
     let files = collect_merchant_files(input_dir, config.merchant_no)?;
     if files.is_empty() {
         return Err(ProcessError::NoInput {
-            pattern: format!("MER_{}_*.xlsx", config.merchant_no),
+            pattern: format!("MER_{}_*（.xlsx 或 .xls）", config.merchant_no),
         });
     }
     let mut references = HashMap::new();
@@ -684,7 +682,7 @@ pub(crate) fn appliance_references_by_order(
                     )
                 });
                 let (order, reference) = (order?, reference?);
-                let (order, reference) = (value_text(&order).trim(), value_text(&reference));
+                let (order, reference) = (order.text_or_empty().trim(), reference.text_or_empty());
                 if !order.is_empty() && !reference.trim().is_empty() {
                     references
                         .entry(order.to_string())
@@ -704,7 +702,7 @@ fn run_uploaded(
     let files = collect_merchant_files(input_dir, config.merchant_no)?;
     if files.is_empty() {
         return Err(ProcessError::NoInput {
-            pattern: format!("MER_{}_*.xlsx", config.merchant_no),
+            pattern: format!("MER_{}_*（.xlsx 或 .xls）", config.merchant_no),
         });
     }
 
@@ -752,8 +750,8 @@ fn run_uploaded(
                 }
 
                 let subsidy = refund_subsidy.matched(
-                    value_text(&record_row.values[VALUE_COL_ORDER_NO]),
-                    value_text(&record_row.values[VALUE_COL_REFERENCE]),
+                    record_row.values[VALUE_COL_ORDER_NO].text_or_empty(),
+                    record_row.values[VALUE_COL_REFERENCE].text_or_empty(),
                 );
                 if subsidy.is_some() {
                     record_row.values[VALUE_COL_STATUS] = Value::Text("已回款".to_string());
@@ -761,7 +759,7 @@ fn run_uploaded(
                 // 普通未命中回款明细时，按“交易金额×15%”估算并封顶（第5.7节）；估算不改变
                 // 状态，只补充补贴金额，避免与真正命中回款明细的“已回款”混淆。
                 let subsidy = subsidy.or_else(|| {
-                    if value_text(&record_row.values[VALUE_COL_STATUS]) == "审核终止" {
+                    if record_row.values[VALUE_COL_STATUS].text_or_empty() == "审核终止" {
                         None
                     } else {
                         estimate_subsidy(
@@ -781,7 +779,7 @@ fn run_uploaded(
 
     let (mut rows, terminal): (Vec<_>, Vec<_>) = rows
         .into_iter()
-        .partition(|row| value_text(&row.values[VALUE_COL_STATUS]) != "审核终止");
+        .partition(|row| row.values[VALUE_COL_STATUS].text_or_empty() != "审核终止");
     rows.extend(terminal);
     Ok(Table {
         columns: output_columns(config),
@@ -1157,7 +1155,7 @@ mod tests {
             table
                 .rows
                 .iter()
-                .map(|r| value_text(&r.values[3]))
+                .map(|r| r.values[3].text_or_empty())
                 .collect::<Vec<_>>(),
             ["PAID", "NORMAL", "UNPAID", "UNPAID2"]
         );
@@ -1221,7 +1219,7 @@ mod tests {
             "MER_89813015722APT1_20260914101809_yjhx.xlsx",
             "89813014812B06R"
         ));
-        assert!(!matches_filename(
+        assert!(matches_filename(
             "MER_89813014812B06R_20260914101809_yjhx.xls",
             "89813014812B06R"
         ));
@@ -1232,11 +1230,17 @@ mod tests {
         let dir = unique_temp_path("uploaded-digital-happy-path");
         std::fs::create_dir_all(&dir).unwrap();
         write_refund_digital_fixture(&dir, &[]); // 回款明细无命中，补贴金额留空
+        let mut headers = standard_headers(&DIGITAL_TAIL);
+        let mut row = digital_row("UUID-1", "89813014812B06R", "ORDER-1");
+        headers.swap(0, 42);
+        row.swap(0, 42);
+        headers.insert(5, "新增列");
+        row.insert(5, "无关值");
         write_workbook(
             &dir.join("MER_89813014812B06R_20260914101809_yjhx.xlsx"),
             "以旧换新数据[手机/其他3C]",
-            &standard_headers(&DIGITAL_TAIL),
-            &[digital_row("UUID-1", "89813014812B06R", "ORDER-1")],
+            &headers,
+            &[row],
         );
 
         let table = UPLOADED_DIGITAL.run(&dir).unwrap();
@@ -1359,23 +1363,22 @@ mod tests {
     }
 
     #[test]
-    fn front_header_check_is_exact_for_autonomous_and_prefix_for_standard() {
-        let owned = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        let mut standard = owned(&FRONT_HEADERS);
-        assert_eq!(validate_front_header(&standard), Ok(false));
-        standard.push("尾部扩展列".into());
-        assert_eq!(validate_front_header(&standard), Ok(false));
-        assert!(validate_front_header(&standard[..FRONT_LEN - 1]).is_err());
+    fn recognizes_autonomous_headers_after_columns_move() {
+        let mut header: Vec<_> = AUTONOMOUS_HEADERS
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        header.reverse();
+        header.insert(1, "新增列".into());
+        assert!(is_autonomous_header(&header));
 
-        let mut autonomous = owned(&AUTONOMOUS_HEADERS);
-        assert_eq!(validate_front_header(&autonomous), Ok(true));
-        assert!(validate_front_header(&autonomous[..AUTONOMOUS_HEADERS.len() - 1]).is_err());
-        autonomous.push("多余列".into());
-        assert!(validate_front_header(&autonomous).is_err());
+        let mut standard: Vec<_> = FRONT_HEADERS.iter().map(|name| name.to_string()).collect();
+        standard.push("firstClassCategory".into());
+        assert!(!is_autonomous_header(&standard));
     }
 
     #[test]
-    fn rejects_front_header_that_does_not_match_fixed_structure() {
+    fn rejects_missing_required_front_field() {
         let dir = unique_temp_path("uploaded-header-mismatch");
         std::fs::create_dir_all(&dir).unwrap();
         write_refund_appliance_fixture(&dir, &[]);
@@ -1956,7 +1959,7 @@ mod tests {
 
         let normal = appliance_row("UUID-AUTO", "89813015722APT1", "ORDER-AUTO");
         let mut row = vec![""; AUTONOMOUS_HEADERS.len()];
-        row[..SHARED_FRONT_LEN].copy_from_slice(&normal[..SHARED_FRONT_LEN]);
+        row[..23].copy_from_slice(&normal[..23]);
         row[37] = "2026-09-15 13:00:00"; // 签收时间
         row[38] = "30.00"; // subsideAmt
         row[43] = "PIC_SECOND_AUTO"; // 第二个 图片1
@@ -1968,10 +1971,15 @@ mod tests {
         row[78] = "是";
         row[79] = "20260110";
         row[81] = "否";
+        let mut headers = AUTONOMOUS_HEADERS.to_vec();
+        headers.swap(23, 58);
+        row.swap(23, 58);
+        headers.insert(0, "新增列");
+        row.insert(0, "无关值");
         write_workbook(
             &dir.join("MER_89813015722APT1_20260928132906_yjhx.xlsx"),
             "自主品类",
-            &AUTONOMOUS_HEADERS,
+            &headers,
             &[row],
         );
 

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// 候选值优先判定结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,18 +10,15 @@ pub(crate) enum PriorityOutcome {
 
 impl PriorityOutcome {
     /// 对一组候选值去重：恰好一个不同值→`Unique`；两个及以上→`Ambiguous`；没有候选→`NoHit`。
-    pub(crate) fn resolve(hits: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        let mut distinct = HashSet::new();
-        for hit in hits {
-            distinct.insert(hit.into());
-            if distinct.len() > 1 {
-                return Self::Ambiguous;
-            }
+    pub(crate) fn resolve(hits: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        let mut hits = hits.into_iter();
+        let Some(first) = hits.next() else {
+            return Self::NoHit;
+        };
+        if hits.any(|hit| hit.as_ref() != first.as_ref()) {
+            return Self::Ambiguous;
         }
-        match distinct.into_iter().next() {
-            Some(unique) => Self::Unique(unique),
-            None => Self::NoHit,
-        }
+        Self::Unique(first.as_ref().to_owned())
     }
 
     /// 解包为唯一值；若是歧义则累加计数器并返回 None；若是无命中返回 None。
@@ -63,7 +60,7 @@ impl MultiValueIndex {
         let Some(hits) = self.map.get(key) else {
             return PriorityOutcome::NoHit;
         };
-        PriorityOutcome::resolve(hits.iter().cloned())
+        PriorityOutcome::resolve(hits)
     }
 
     #[cfg(test)]

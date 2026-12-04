@@ -3,8 +3,8 @@ use std::path::Path;
 
 use rust_decimal::Decimal;
 
-use crate::io::paths::list_xlsx_files;
-use crate::io::xlsx_reader::{RawCell, SheetGrid, open_sheets};
+use crate::io::paths::{excel_stem, list_excel_files};
+use crate::io::xlsx_reader::{SheetGrid, open_sheets};
 use crate::model::{Column, ColumnType, DecimalScale, Fill, ProcessError, Row, Table, Value};
 
 use super::{
@@ -104,9 +104,9 @@ pub(crate) struct UnionPayRecord {
     pub buyer_id: String,
 }
 
-/// 文件名须匹配`89813014812B06R_MX_*.xlsx`或`89813015722APT1_MX_*.xlsx`。
+/// 文件名须匹配`89813014812B06R_MX_*`或`89813015722APT1_MX_*`，并使用支持的扩展名。
 fn matches_filename(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".xlsx") else {
+    let Some(stem) = excel_stem(name) else {
         return false;
     };
     ALLOWED_MERCHANTS
@@ -116,11 +116,12 @@ fn matches_filename(name: &str) -> bool {
 
 fn read_record(
     sheet: &SheetGrid,
+    columns: &[u32; HEADERS.len()],
     row: u32,
     file: &str,
     sheet_name: &str,
 ) -> Result<UnionPayRecord, ProcessError> {
-    let cells: Vec<RawCell> = (1..=26).map(|col| sheet.cell(row, col)).collect();
+    let cells = columns.map(|col| sheet.cell(row, col));
 
     let text_at = |index: usize| -> Result<String, ProcessError> {
         cell_text(&cells[index - 1]).map_err(|detail| {
@@ -196,8 +197,8 @@ fn is_valid_ref_no(value: &str) -> bool {
 /// 文件发现 → 工作表与表头校验 → 排除首行汇总、表头、末行提示
 /// → 返回有效原始交易。`coupons.rs`复用本函数建立参考号校验集。
 pub(crate) fn load_records(input_dir: &Path) -> Result<Vec<UnionPayRecord>, ProcessError> {
-    let all_xlsx = list_xlsx_files(input_dir)?;
-    let mut files: Vec<_> = all_xlsx
+    let all_excel = list_excel_files(input_dir)?;
+    let mut files: Vec<_> = all_excel
         .into_iter()
         .filter(|path| {
             path.file_name()
@@ -209,7 +210,7 @@ pub(crate) fn load_records(input_dir: &Path) -> Result<Vec<UnionPayRecord>, Proc
     if files.is_empty() {
         return Err(ProcessError::NoInput {
             pattern: ALLOWED_MERCHANTS
-                .map(|m| format!("{m}_MX_*.xlsx"))
+                .map(|m| format!("{m}_MX_*（.xlsx 或 .xls）"))
                 .join(" / "),
         });
     }
@@ -223,14 +224,14 @@ pub(crate) fn load_records(input_dir: &Path) -> Result<Vec<UnionPayRecord>, Proc
         for sheet in &sheets {
             let sheet_name = sheet.name().to_string();
 
-            let header = sheet.row_texts(2);
-            if !header.iter().map(String::as_str).eq(HEADERS) {
-                return Err(ProcessError::Structure {
-                    file: file_name,
-                    sheet: sheet_name,
-                    detail: format!("第2行表头与规定的26个字段不一致：{header:?}"),
-                });
-            }
+            let columns =
+                super::required_columns(&sheet.row_texts(2), HEADERS).map_err(|detail| {
+                    ProcessError::Structure {
+                        file: file_name.clone(),
+                        sheet: sheet_name.clone(),
+                        detail: format!("第2行表头：{detail}"),
+                    }
+                })?;
 
             let last_row = sheet.last_value_row().unwrap_or(0);
             if last_row < 3 {
@@ -240,17 +241,20 @@ pub(crate) fn load_records(input_dir: &Path) -> Result<Vec<UnionPayRecord>, Proc
                     detail: "缺少有效交易数据区域（第3行至倒数第2行）".to_string(),
                 });
             }
-            let notice = sheet.cell(last_row, 1).to_string();
-            if notice != D1_NOTICE {
+            if !sheet
+                .row_texts(last_row)
+                .iter()
+                .any(|value| value == D1_NOTICE)
+            {
                 return Err(ProcessError::Structure {
                     file: file_name,
                     sheet: sheet_name,
-                    detail: format!("末行提示文字与规定不符：{notice:?}"),
+                    detail: "末行缺少规定的D1手续费提示".to_string(),
                 });
             }
 
             for row in 3..last_row {
-                let record = read_record(sheet, row, &file_name, &sheet_name)?;
+                let record = read_record(sheet, &columns, row, &file_name, &sheet_name)?;
                 records.push(record);
             }
         }
@@ -459,7 +463,7 @@ mod tests {
 
     #[test]
     fn ignores_files_with_unmatched_names() {
-        assert!(matches_filename("89813014812B06R_MX_20260914101809_1.xlsx"));
+        assert!(matches_filename("89813014812B06R_MX_20260914101809_1.xls"));
         assert!(matches_filename("89813014812B06R_MX_20261001103359.xlsx"));
         assert!(matches_filename("89813015722APT1_MX_20261001104543.xlsx"));
         assert!(!matches_filename("89813014812B06R_MX_20260914101809_1.csv"));

@@ -1,17 +1,20 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::io::paths::find_excel_file;
 use crate::io::xlsx_reader::{SheetGrid, open_sheets};
 use crate::model::{Column, ColumnType, ProcessError, Row, Table, Value};
 
 use super::{
     Category, Job, MultiValueIndex, PipelineContext, build_match_doc_no, cell_text, data_error,
-    parse_date_field, text_value,
+    parse_date_field, required_columns, text_value,
 };
 
+const SOURCE_STEM: &str = "收款单统计";
+#[cfg(test)]
 const FILE_NAME: &str = "收款单统计.xlsx";
-const LEGACY_FILE_NAME: &str = "收款单统计.xls";
 
+#[cfg(test)]
 pub(crate) const SOURCE_HEADERS: [&str; 60] = [
     "日期",
     "销售部门",
@@ -97,22 +100,20 @@ struct SourceColumns {
 }
 
 impl SourceColumns {
-    /// 表头须恰好是第9.2节的60个字段（顺序不限，不得缺失、重复或增加）。
-    fn from_header(header: &[String]) -> Option<Self> {
-        let mut got: Vec<&str> = header.iter().map(String::as_str).collect();
-        let mut expected = SOURCE_HEADERS.to_vec();
-        got.sort_unstable();
-        expected.sort_unstable();
-        if got != expected {
-            return None;
-        }
-        let col = |name: &str| header.iter().position(|h| h == name).map(|i| i as u32 + 1);
-        Some(Self {
-            date: col("日期")?,
-            doc_no: col("单据号")?,
-            sale_category: col("销售类别")?,
-            product_name: col("商品名称")?,
-            original_ticket_no: col("原票号")?,
+    fn from_header(header: &[String]) -> Result<Self, String> {
+        let [
+            date,
+            doc_no,
+            sale_category,
+            product_name,
+            original_ticket_no,
+        ] = required_columns(header, ["日期", "单据号", "销售类别", "商品名称", "原票号"])?;
+        Ok(Self {
+            date,
+            doc_no,
+            sale_category,
+            product_name,
+            original_ticket_no,
         })
     }
 }
@@ -174,14 +175,9 @@ pub(crate) fn remark_index(records: &[ReceiptRecord]) -> MultiValueIndex {
 /// 读取并计算全部有效明细的退货`备注`，供本任务及第 10 节
 /// 销售用券情况统计的`备注`匹配复用；不做输出列裁剪。
 pub(crate) fn load_records(input_dir: &Path) -> Result<Vec<ReceiptRecord>, ProcessError> {
-    let file = [FILE_NAME, LEGACY_FILE_NAME]
-        .into_iter()
-        .find(|name| input_dir.join(name).is_file())
-        .ok_or_else(|| ProcessError::NoInput {
-            pattern: format!("{FILE_NAME} 或 {LEGACY_FILE_NAME}"),
-        })?;
-
-    let sheets = open_sheets(&input_dir.join(file))?;
+    let path = find_excel_file(input_dir, SOURCE_STEM)?;
+    let file = path.file_name().unwrap().to_string_lossy();
+    let sheets = open_sheets(&path)?;
     if sheets.len() != 1 {
         return Err(ProcessError::Structure {
             file: file.to_string(),
@@ -192,27 +188,31 @@ pub(crate) fn load_records(input_dir: &Path) -> Result<Vec<ReceiptRecord>, Proce
     let sheet = &sheets[0];
     let sheet_name = sheet.name().to_string();
 
-    let Some(columns) = SourceColumns::from_header(&sheet.row_texts(2)) else {
-        return Err(ProcessError::Structure {
+    let columns = SourceColumns::from_header(&sheet.row_texts(2)).map_err(|detail| {
+        ProcessError::Structure {
             file: file.to_string(),
-            sheet: sheet_name,
-            detail: "第2行表头与规定的60个字段不一致".to_string(),
-        });
-    };
+            sheet: sheet_name.clone(),
+            detail: format!("第2行表头：{detail}"),
+        }
+    })?;
 
     let last_row = sheet.last_value_row().unwrap_or(2);
-    let total_marker = sheet.cell(last_row, 1).to_string();
-    if total_marker != "合计" {
+    if last_row < 3
+        || !sheet
+            .row_texts(last_row)
+            .iter()
+            .any(|value| value == "合计")
+    {
         return Err(ProcessError::Structure {
             file: file.to_string(),
             sheet: sheet_name,
-            detail: format!("最后一个实际有值行第1列应为“合计”，实际为“{total_marker}”"),
+            detail: "最后一个实际有值行缺少“合计”标记".to_string(),
         });
     }
 
     let mut records = Vec::new();
     for row in 3..last_row {
-        records.push(read_row(sheet, &columns, row, file, &sheet_name)?);
+        records.push(read_row(sheet, &columns, row, &file, &sheet_name)?);
     }
 
     compute_remarks(&mut records);
@@ -416,9 +416,15 @@ mod tests {
         assert_eq!(columns.doc_no, 58);
         assert_eq!(columns.original_ticket_no, 20);
 
-        header[0] = "日期".to_string(); // 重复`日期`、缺失`Crm会员账号`
-        assert!(SourceColumns::from_header(&header).is_none());
-        assert!(SourceColumns::from_header(&header[1..]).is_none());
+        header[0] = "新字段".to_string();
+        header.insert(1, "另一新增列".to_string());
+        assert_eq!(SourceColumns::from_header(&header).unwrap().date, 61);
+
+        header[0] = "日期".to_string();
+        assert!(SourceColumns::from_header(&header).is_err());
+        header.pop();
+        header[0] = "新字段".to_string();
+        assert!(SourceColumns::from_header(&header).is_err());
     }
 
     fn doc_no_of(row: &Row) -> &str {

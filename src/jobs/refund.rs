@@ -6,7 +6,7 @@ use std::str::FromStr;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 
-use crate::io::paths::list_xlsx_files;
+use crate::io::paths::{excel_stem, list_excel_files};
 use crate::io::xlsx_reader::{RawCell, SheetGrid, for_each_sheet};
 use crate::model::{Column, ColumnType, DecimalScale, Fill, ProcessError, Row, Table, Value};
 
@@ -129,8 +129,8 @@ const APPLIANCE_CONFIG: RefundConfig = RefundConfig {
     category: Category::RefundAppliance,
     title: "家电电脑回款明细",
     output_stem: "回款明细家电电脑",
-    filename_suffix: "年家电类以旧换新补贴明细已经回款下发.xlsx",
-    short_filename_suffix: "年以旧换新补贴明细.xlsx",
+    filename_suffix: "年家电类以旧换新补贴明细已经回款下发",
+    short_filename_suffix: "年以旧换新补贴明细",
     field_synonyms: APPLIANCE_SYNONYMS,
     required_indices: &APPLIANCE_REQUIRED,
     dealer_code: MERCHANT_APPLIANCE,
@@ -169,8 +169,8 @@ const DIGITAL_CONFIG: RefundConfig = RefundConfig {
     category: Category::RefundDigital,
     title: "数码回款明细",
     output_stem: "回款明细数码",
-    filename_suffix: "年数码补贴明细已经回款下发.xlsx",
-    short_filename_suffix: "年数码补贴明细.xlsx",
+    filename_suffix: "年数码补贴明细已经回款下发",
+    short_filename_suffix: "年数码补贴明细",
     field_synonyms: DIGITAL_SYNONYMS,
     required_indices: &DIGITAL_REQUIRED,
     dealer_code: MERCHANT_DIGITAL,
@@ -212,7 +212,8 @@ impl Job for RefundJob {
 
 /// 文件名须为`<4 位年份><后缀>`，如`2026年家电类以旧换新补贴明细已经回款下发.xlsx`。
 fn filename_year<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
-    name.strip_suffix(suffix)
+    excel_stem(name)?
+        .strip_suffix(suffix)
         .filter(|year| year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -510,7 +511,7 @@ fn locate_header(sheet: &SheetGrid, config: &RefundConfig) -> Result<u32, String
 
 /// §7.1、§8.1：先比较年份，同年优先选择“已经回款下发”。
 fn source_file(config: &RefundConfig, input_dir: &Path) -> Result<PathBuf, ProcessError> {
-    let candidates: Vec<_> = list_xlsx_files(input_dir)?
+    let candidates: Vec<_> = list_excel_files(input_dir)?
         .into_iter()
         .filter_map(|path| {
             let name = path.file_name()?.to_str()?;
@@ -527,7 +528,7 @@ fn source_file(config: &RefundConfig, input_dir: &Path) -> Result<PathBuf, Proce
     if candidates.is_empty() {
         return Err(ProcessError::NoInput {
             pattern: format!(
-                "yyyy{} 或 yyyy{}",
+                "yyyy{} 或 yyyy{}（.xlsx 或 .xls）",
                 config.filename_suffix, config.short_filename_suffix
             ),
         });
@@ -876,22 +877,22 @@ mod tests {
     fn filename_year_requires_four_digit_year_prefix() {
         assert_eq!(
             filename_year(
-                "2026年家电类以旧换新补贴明细已经回款下发.xlsx",
-                "年家电类以旧换新补贴明细已经回款下发.xlsx"
+                "2026年家电类以旧换新补贴明细已经回款下发.xls",
+                "年家电类以旧换新补贴明细已经回款下发"
             ),
             Some("2026")
         );
         assert!(
             filename_year(
                 "26年家电类以旧换新补贴明细已经回款下发.xlsx",
-                "年家电类以旧换新补贴明细已经回款下发.xlsx"
+                "年家电类以旧换新补贴明细已经回款下发"
             )
             .is_none()
         );
         assert!(
             filename_year(
                 "2026年数码补贴明细已经回款下发.xlsx",
-                "年家电类以旧换新补贴明细已经回款下发.xlsx"
+                "年家电类以旧换新补贴明细已经回款下发"
             )
             .is_none()
         );

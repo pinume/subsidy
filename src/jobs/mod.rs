@@ -246,6 +246,19 @@ pub(crate) fn resolve_synonym_column(
     }
 }
 
+/// 按业务顺序解析必需字段，表头中的其他列不参与映射。
+pub(crate) fn required_columns<const N: usize>(
+    header: &[String],
+    fields: [&str; N],
+) -> Result<[u32; N], String> {
+    let mut columns = [0; N];
+    for (column, field) in columns.iter_mut().zip(fields) {
+        *column = resolve_synonym_column(header, &[field], 0)?
+            .ok_or_else(|| format!("缺少必需字段：{field}"))?;
+    }
+    Ok(columns)
+}
+
 /// 由`Value::Date`与去“收款”前缀的单据号拼接匹配单据号；`doc_no_value`为空或`date`不是
 /// `Value::Date`时留空（第9、10节共用）。
 pub(crate) fn build_match_doc_no(date: &Value, doc_no_value: &str) -> String {
