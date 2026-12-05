@@ -22,8 +22,8 @@ pub enum Category {
 
 pub(crate) mod context;
 pub(crate) mod multi_value_index;
-pub(crate) use context::MatchStats;
 pub use context::PipelineContext;
+pub(crate) use context::{AmbiguityKind, HitKind, MatchStats};
 pub(crate) use multi_value_index::{MultiValueIndex, PriorityOutcome};
 
 pub(crate) const MERCHANT_DIGITAL: &str = "89813014812B06R";

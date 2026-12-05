@@ -12,9 +12,9 @@ use crate::utils::{numbers, text};
 
 use super::uploaded::{self, UploadKey, UploadStatusIndex};
 use super::{
-    Category, Job, MatchStats, MultiValueIndex, PipelineContext, PriorityOutcome,
-    build_match_doc_no, cell_amount, cell_text, data_error, parse_date_field, required_columns,
-    text_value,
+    AmbiguityKind, Category, HitKind, Job, MatchStats, MultiValueIndex, PipelineContext,
+    PriorityOutcome, build_match_doc_no, cell_amount, cell_text, data_error, parse_date_field,
+    required_columns, text_value,
 };
 
 const SOURCE_STEM: &str = "销售用券情况统计";
@@ -324,15 +324,15 @@ impl<'a> SalesCouponReconciler<'a> {
         let quantity = quantity_of(record.subsidy);
         let match_doc_no = build_match_doc_no(&record.doc_date, &record.doc_no);
         let reference = reference_outcome(&record.summary, self.authority)
-            .into_unique(self.stats.ambiguous_counter(MatchStats::AMB_REFERENCE));
+            .into_unique(self.stats.ambiguous_counter(AmbiguityKind::Reference));
         let invoice_no = self
             .invoice_index
             .resolve(Some(&match_doc_no))
-            .into_unique(self.stats.ambiguous_counter(MatchStats::AMB_INVOICE_NO));
+            .into_unique(self.stats.ambiguous_counter(AmbiguityKind::InvoiceNo));
         let receipts_hit = self
             .receipts_index
             .resolve(Some(&match_doc_no))
-            .into_unique(self.stats.ambiguous_counter(MatchStats::AMB_RECEIPTS));
+            .into_unique(self.stats.ambiguous_counter(AmbiguityKind::Receipts));
         let fill = receipts_hit.is_some().then_some(Fill::Pink);
 
         let identity = crate::utils::product::ProductIdentity::from_sales(
@@ -346,15 +346,15 @@ impl<'a> SalesCouponReconciler<'a> {
         };
 
         let (hit_kind, remark) = match receipts_hit {
-            Some(value) => (MatchStats::HIT_RECEIPTS, Some(value)),
+            Some(value) => (HitKind::Receipts, Some(value)),
             None => match uploaded.matched(
                 reference.as_deref(),
                 invoice_no.as_deref(),
-                self.stats.ambiguous_counter(MatchStats::AMB_UPLOAD_STATUS),
+                self.stats.ambiguous_counter(AmbiguityKind::UploadStatus),
             ) {
-                Some((UploadKey::Reference, status)) => (MatchStats::HIT_REFERENCE, Some(status)),
-                Some((UploadKey::InvoiceNo, status)) => (MatchStats::HIT_INVOICE, Some(status)),
-                None => (MatchStats::NOT_UPLOADED, None),
+                Some((UploadKey::Reference, status)) => (HitKind::Reference, Some(status)),
+                Some((UploadKey::InvoiceNo, status)) => (HitKind::Invoice, Some(status)),
+                None => (HitKind::NotUploaded, None),
             },
         };
         self.stats.record_hit(hit_kind);
@@ -513,7 +513,7 @@ fn eleven_digit_pattern() -> &'static Regex {
 }
 
 /// 第 2 级（§10.6.2）：读取完整连续的 11 位数字并补大写 `N`；前导不得紧邻 ASCII 字母/数字，
-/// 后续连续 ASCII 字母/数字串须为空或已确认非标准尾缀（`W`、`M`、`n`、`nN`、`H`、`B`）。
+/// 后续连续 ASCII 字母/数字串须为空或纯字母尾缀（允许纠正非标准字母尾缀，不得含数字或跨段拼接）。
 fn eleven_digit_hits<'a>(
     summary: &'a str,
     authority: &'a HashSet<String>,
@@ -521,18 +521,12 @@ fn eleven_digit_hits<'a>(
     eleven_digit_pattern()
         .find_iter(summary)
         .filter(move |m| {
-            let before_ok = summary[..m.start()]
-                .chars()
-                .next_back()
-                .is_none_or(|c| !c.is_ascii_alphanumeric());
-            if !before_ok {
-                return false;
-            }
             let tail_len = summary[m.end()..]
                 .find(|c: char| !c.is_ascii_alphanumeric())
                 .unwrap_or(summary.len() - m.end());
             let tail = &summary[m.end()..m.end() + tail_len];
-            tail.is_empty() || matches!(tail, "W" | "M" | "n" | "nN" | "H" | "B")
+            text::has_isolated_boundaries(summary, m.start(), m.end() + tail_len)
+                && tail.bytes().all(|b| b.is_ascii_alphabetic())
         })
         .map(|m| format!("{}N", m.as_str()))
         .filter(move |candidate| authority.contains(candidate))
@@ -592,7 +586,7 @@ mod tests {
             &mut stats,
         );
         assert_eq!(row.values[10], Value::Text("未上传".into()));
-        assert_eq!(stats.ambiguous_count(MatchStats::AMB_UPLOAD_STATUS), 1);
+        assert_eq!(stats.ambiguous_count(AmbiguityKind::UploadStatus), 1);
     }
 
     /// 第10.12.2节：参考号歧义按未命中处理，降级到数电发票号码匹配。
@@ -639,7 +633,7 @@ mod tests {
         let row = upload_stage_row(&conflicting_reference(), &by_invoice, &mut stats);
         assert_eq!(row.values[10], Value::Text("待审核".into()));
         assert_eq!(stats.hits(), [0, 0, 1, 0]);
-        assert_eq!(stats.ambiguous_count(MatchStats::AMB_UPLOAD_STATUS), 1);
+        assert_eq!(stats.ambiguous_count(AmbiguityKind::UploadStatus), 1);
     }
 
     #[test]
@@ -651,7 +645,7 @@ mod tests {
         let row = upload_stage_row(&by_reference, &MultiValueIndex::new(), &mut stats);
         assert_eq!(row.values[10], Value::Text("已回款".into()));
         assert_eq!(stats.hits(), [0, 1, 0, 0]);
-        assert_eq!(stats.ambiguous_count(MatchStats::AMB_UPLOAD_STATUS), 0);
+        assert_eq!(stats.ambiguous_count(AmbiguityKind::UploadStatus), 0);
     }
 
     #[test]
@@ -662,7 +656,7 @@ mod tests {
         let mut stats = MatchStats::default();
         let row = upload_stage_row(&conflicting_reference(), &by_invoice, &mut stats);
         assert_eq!(row.values[10], Value::Text("未上传".into()));
-        assert_eq!(stats.ambiguous_count(MatchStats::AMB_UPLOAD_STATUS), 1);
+        assert_eq!(stats.ambiguous_count(AmbiguityKind::UploadStatus), 1);
     }
 
     #[test]
@@ -710,9 +704,10 @@ mod tests {
             extract_reference("单号16867252734完成", &authority),
             Some("16867252734N".to_string())
         );
-        // 第 2 级允许已确认非标准尾缀，但不得绕过第 1 级边界守卫从更长字母数字串中截取。
+        // 第 2 级允许纠正非标准纯字母尾缀，但不得绕过第 1 级边界守卫从更长字母数字串中截取。
         for valid in [
             "16867252734W",
+            "16867252734w",
             "16867252734M",
             "16867252734n",
             "16867252734nN",

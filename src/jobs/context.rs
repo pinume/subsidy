@@ -5,6 +5,26 @@ use std::rc::Rc;
 use super::{Category, MultiValueIndex, invoice, receipts, unionpay};
 use crate::model::{ProcessError, Table};
 
+/// 销售用券互斥的四类匹配结果（§10.12）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum HitKind {
+    Receipts = 0,
+    Reference = 1,
+    Invoice = 2,
+    NotUploaded = 3,
+}
+
+/// 销售用券各阶段歧义分类（§10.12，不同阶段可重复计数）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum AmbiguityKind {
+    Reference = 0,
+    InvoiceNo = 1,
+    Receipts = 2,
+    UploadStatus = 3,
+}
+
 /// 命中分类互斥；不同阶段的歧义可重复计数。
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MatchStats {
@@ -13,23 +33,12 @@ pub(crate) struct MatchStats {
 }
 
 impl MatchStats {
-    // `hits` 下标：互斥的四类匹配结果。
-    pub(crate) const HIT_RECEIPTS: usize = 0;
-    pub(crate) const HIT_REFERENCE: usize = 1;
-    pub(crate) const HIT_INVOICE: usize = 2;
-    pub(crate) const NOT_UPLOADED: usize = 3;
-    // `ambiguous` 下标：各阶段歧义记录数。
-    pub(crate) const AMB_REFERENCE: usize = 0;
-    pub(crate) const AMB_INVOICE_NO: usize = 1;
-    pub(crate) const AMB_RECEIPTS: usize = 2;
-    pub(crate) const AMB_UPLOAD_STATUS: usize = 3;
-
-    pub(crate) fn record_hit(&mut self, kind: usize) {
-        self.hits[kind] += 1;
+    pub(crate) fn record_hit(&mut self, kind: HitKind) {
+        self.hits[kind as usize] += 1;
     }
 
-    pub(crate) fn ambiguous_counter(&mut self, kind: usize) -> &mut usize {
-        &mut self.ambiguous[kind]
+    pub(crate) fn ambiguous_counter(&mut self, kind: AmbiguityKind) -> &mut usize {
+        &mut self.ambiguous[kind as usize]
     }
 
     pub(crate) fn total_hits(&self) -> usize {
@@ -47,8 +56,8 @@ impl MatchStats {
     }
 
     #[cfg(test)]
-    pub(crate) fn ambiguous_count(&self, kind: usize) -> usize {
-        self.ambiguous[kind]
+    pub(crate) fn ambiguous_count(&self, kind: AmbiguityKind) -> usize {
+        self.ambiguous[kind as usize]
     }
 }
 
@@ -148,18 +157,18 @@ impl PipelineContext {
         if let Some(stats) = self.stats {
             println!(
                 "匹配统计：收款单备注 {}，上传参考号 {}，上传发票号 {}，未上传 {}；合计 {}。",
-                stats.hits[MatchStats::HIT_RECEIPTS],
-                stats.hits[MatchStats::HIT_REFERENCE],
-                stats.hits[MatchStats::HIT_INVOICE],
-                stats.hits[MatchStats::NOT_UPLOADED],
+                stats.hits[HitKind::Receipts as usize],
+                stats.hits[HitKind::Reference as usize],
+                stats.hits[HitKind::Invoice as usize],
+                stats.hits[HitKind::NotUploaded as usize],
                 stats.total_hits()
             );
             println!(
                 "歧义记录：参考号提取 {}，发票号码 {}，收款单备注 {}，上传状态 {}（不同阶段可重复计数）。",
-                stats.ambiguous[MatchStats::AMB_REFERENCE],
-                stats.ambiguous[MatchStats::AMB_INVOICE_NO],
-                stats.ambiguous[MatchStats::AMB_RECEIPTS],
-                stats.ambiguous[MatchStats::AMB_UPLOAD_STATUS]
+                stats.ambiguous[AmbiguityKind::Reference as usize],
+                stats.ambiguous[AmbiguityKind::InvoiceNo as usize],
+                stats.ambiguous[AmbiguityKind::Receipts as usize],
+                stats.ambiguous[AmbiguityKind::UploadStatus as usize]
             );
         }
     }

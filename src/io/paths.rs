@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use crate::model::ProcessError;
@@ -21,6 +21,14 @@ fn normalize_raw_path(raw: &str) -> String {
     unquoted.trim().to_string()
 }
 
+fn to_absolute_path(path: &Path) -> Result<PathBuf, ProcessError> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
 /// 解析用户输入的源文件夹路径：去首尾空白与成对引号，相对路径以当前工作目录为基准
 /// 解析为绝对路径，并确认该路径存在、是文件夹且可读取。
 pub fn resolve_input_dir(raw: &str) -> Result<PathBuf, ProcessError> {
@@ -32,12 +40,7 @@ pub fn resolve_input_dir(raw: &str) -> Result<PathBuf, ProcessError> {
         });
     }
 
-    let candidate = Path::new(&normalized);
-    let absolute = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(candidate)
-    };
+    let absolute = to_absolute_path(Path::new(&normalized))?;
 
     if !absolute.exists() {
         return Err(ProcessError::InvalidPath {
@@ -85,7 +88,15 @@ pub(crate) fn find_excel_file(dir: &Path, stem: &str) -> Result<PathBuf, Process
         })
 }
 
-/// 列出输入目录直接包含的 Excel 文件，排除临时文件，同名时优先取 .xlsx（不区分扩展名大小写）。
+struct ExcelEntry {
+    stem: String,
+    is_xlsx: bool,
+    name: String,
+    path: PathBuf,
+}
+
+/// 列出输入目录直接包含的 Excel 文件，排除临时文件，同名时优先取 .xlsx（不区分扩展名大小写）；
+/// 大小写敏感文件系统上同主名同格式存在多个大小写变体（如 `foo.xlsx` 与 `foo.XLSX`）时报结构异常。
 pub(crate) fn list_excel_files(dir: &Path) -> Result<Vec<PathBuf>, ProcessError> {
     let mut entries = Vec::new();
     let mut xlsx_stems = HashSet::new();
@@ -106,24 +117,39 @@ pub(crate) fn list_excel_files(dir: &Path) -> Result<Vec<PathBuf>, ProcessError>
         if is_xlsx {
             xlsx_stems.insert(stem.to_string());
         }
-        entries.push((stem.to_string(), is_xlsx, name.to_string(), path));
+        entries.push(ExcelEntry {
+            stem: stem.to_string(),
+            is_xlsx,
+            name: name.to_string(),
+            path,
+        });
     }
-    entries.sort_by(|a, b| a.2.cmp(&b.2));
-    Ok(entries
-        .into_iter()
-        .filter(|(stem, is_xlsx, _, _)| *is_xlsx || !xlsx_stems.contains(stem))
-        .map(|(_, _, _, path)| path)
-        .collect())
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut seen_by_stem: HashMap<String, String> = HashMap::new();
+    let mut files = Vec::new();
+    for entry in entries {
+        if !entry.is_xlsx && xlsx_stems.contains(&entry.stem) {
+            continue;
+        }
+        if let Some(first) = seen_by_stem.insert(entry.stem, entry.name.clone()) {
+            return Err(ProcessError::Structure {
+                file: entry.name.clone(),
+                sheet: String::new(),
+                detail: format!(
+                    "存在同主名同格式的大小写重复文件：{first} 与 {}",
+                    entry.name
+                ),
+            });
+        }
+        files.push(entry.path);
+    }
+    Ok(files)
 }
 
 /// 计算源目录的父目录：相对路径补齐工作目录，末尾为 `.` 或 `..` 时按真实目录归约，
 /// 避免 `Path::parent()` 词法弹出导致输出目录落回源目录或单段路径无法 `canonicalize("")`。
 pub(crate) fn sibling_output_dir(input_dir: &Path, folder: &str) -> Result<PathBuf, ProcessError> {
-    let absolute = if input_dir.is_absolute() {
-        input_dir.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(input_dir)
-    };
+    let absolute = to_absolute_path(input_dir)?;
     let normalized = match absolute.components().next_back() {
         Some(Component::CurDir | Component::ParentDir) => std::fs::canonicalize(&absolute)?,
         _ => absolute,
@@ -304,6 +330,23 @@ mod tests {
             dir.join("收款单统计.XLS")
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_same_stem_duplicate_case_extensions() {
+        for pair in [
+            ("收款单统计.xlsx", "收款单统计.XLSX"),
+            ("收款单统计.xls", "收款单统计.XLS"),
+        ] {
+            let dir = scratch_dir("dup-case-ext");
+            std::fs::write(dir.join(pair.0), b"x").unwrap();
+            std::fs::write(dir.join(pair.1), b"x").unwrap();
+            let error = find_excel_file(&dir, "收款单统计").unwrap_err();
+            assert!(matches!(error, ProcessError::Structure { .. }), "{error}");
+            assert!(error.to_string().contains("大小写重复"), "{error}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

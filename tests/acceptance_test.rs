@@ -565,10 +565,17 @@ fn files_matching(input: &Path, matches: impl Fn(&str) -> bool) -> Vec<PathBuf> 
         }
         entries.push((stem.to_string(), is_xlsx, path));
     }
+    let mut seen_stems = HashSet::new();
     let mut files: Vec<_> = entries
         .into_iter()
         .filter(|(stem, is_xlsx, _)| *is_xlsx || !xlsx_stems.contains(stem))
-        .map(|(_, _, path)| path)
+        .map(|(stem, _, path)| {
+            assert!(
+                seen_stems.insert(stem.clone()),
+                "源目录存在同主名同格式的大小写重复文件：{stem}"
+            );
+            path
+        })
         .collect();
     files.sort();
     files

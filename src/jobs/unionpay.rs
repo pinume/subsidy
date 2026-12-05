@@ -123,52 +123,27 @@ fn read_record(
 ) -> Result<UnionPayRecord, ProcessError> {
     let cells = columns.map(|col| sheet.cell(row, col));
 
+    let cell_error = |col_idx: usize, detail: String| {
+        data_error(
+            file,
+            sheet_name,
+            row,
+            HEADERS[col_idx],
+            cells[col_idx].to_string(),
+            detail,
+        )
+    };
     let text_at = |index: usize| -> Result<String, ProcessError> {
-        cell_text(&cells[index - 1]).map_err(|detail| {
-            data_error(
-                file,
-                sheet_name,
-                row,
-                HEADERS[index - 1],
-                cells[index - 1].to_string(),
-                detail,
-            )
-        })
+        cell_text(&cells[index - 1]).map_err(|detail| cell_error(index - 1, detail))
     };
     let amount_at = |index: usize| -> Result<Option<Decimal>, ProcessError> {
-        cell_amount(&cells[index - 1]).map_err(|detail| {
-            data_error(
-                file,
-                sheet_name,
-                row,
-                HEADERS[index - 1],
-                cells[index - 1].to_string(),
-                detail,
-            )
-        })
+        cell_amount(&cells[index - 1]).map_err(|detail| cell_error(index - 1, detail))
     };
 
     Ok(UnionPayRecord {
-        settlement_date: cell_date_or_text(&cells[0]).map_err(|detail| {
-            data_error(
-                file,
-                sheet_name,
-                row,
-                HEADERS[0],
-                cells[0].to_string(),
-                detail,
-            )
-        })?,
-        transaction_time: cell_datetime_or_text(&cells[1]).map_err(|detail| {
-            data_error(
-                file,
-                sheet_name,
-                row,
-                HEADERS[1],
-                cells[1].to_string(),
-                detail,
-            )
-        })?,
+        settlement_date: cell_date_or_text(&cells[0]).map_err(|detail| cell_error(0, detail))?,
+        transaction_time: cell_datetime_or_text(&cells[1])
+            .map_err(|detail| cell_error(1, detail))?,
         terminal_no: text_at(3)?,
         transaction_type: text_at(4)?,
         card_no: text_at(5)?,

@@ -646,7 +646,7 @@ fn collect_merchant_files(
 
 /// 报表规则§6.2.4：家电已上传源文件全部工作表的`订单号`→`检索参考号`，供家电台账补空。
 /// 复用文件识别与表头校验，只读这两列，不依赖回款清洗；按业务前提同一订单号只对应一个参考号，
-/// 保留首个非空值。订单号或参考号为空的行不入表。
+/// 遇到多个不同非空参考号时按数据异常终止。订单号或参考号为空的行不入表。
 pub(crate) fn appliance_references_by_order(
     input_dir: &Path,
 ) -> Result<HashMap<String, String>, ProcessError> {

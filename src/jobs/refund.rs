@@ -589,7 +589,7 @@ fn run_refund(config: &RefundConfig, input_dir: &Path) -> Result<Table, ProcessE
 }
 
 /// 按`商户订单号`、`交易参考号`分别汇总回款明细"正常区域"（排除第7.5/8.6节
-/// 沉底的粉色重复记录）全部`补贴金额`（未去重，格式化为两位小数文本以统一比较）。
+/// 沉底的粉色重复记录）全部`补贴金额`（未去重，归一化尾随零后转文本比较，不静默舍入超两位小数）。
 pub(crate) struct RefundSubsidyIndex {
     by_order: MultiValueIndex,
     by_reference: MultiValueIndex,
