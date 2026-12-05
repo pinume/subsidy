@@ -82,14 +82,16 @@ impl SheetGrid {
         }
     }
 
-    /// 最后一个实际有值行的绝对行号（从 1 开始），按实际非空单元格计算。
+    /// 最后一个实际有值行的绝对行号（从 1 开始），按实际非空单元格计算（排除空字符串单元格）。
     pub fn last_value_row(&self) -> Option<u32> {
         let start_row = self.range.start()?.0;
         self.range
             .used_cells()
-            .map(|(row, _, _)| row as u32)
-            .max()
-            .map(|relative_max| start_row + relative_max + 1)
+            .rev()
+            .find(|(_, _, cell)| {
+                !matches!(cell, Data::Empty) && !matches!(cell, Data::String(s) if s.is_empty())
+            })
+            .map(|(row, _, _)| start_row + row as u32 + 1)
     }
 
     /// 读取某绝对行从 A 列到数据区域末列的文本值，保留开头空列。
@@ -131,7 +133,11 @@ pub(crate) fn for_each_sheet(
     wanted: impl Fn(&str) -> bool,
     mut visit: impl FnMut(SheetGrid) -> Result<(), ProcessError>,
 ) -> Result<(), ProcessError> {
-    let mut workbook = if path.extension().is_some_and(|ext| ext == "xls") {
+    let is_xls = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xls"));
+    let mut workbook = if is_xls {
         open_workbook(path).map(Sheets::Xls).map_err(Error::Xls)
     } else {
         open_workbook(path).map(Sheets::Xlsx).map_err(Error::Xlsx)
@@ -175,6 +181,19 @@ mod tests {
             ));
             assert_eq!(RawCell::from(&cell), RawCell::DateTime(serial));
         }
+    }
+
+    #[test]
+    fn last_value_row_ignores_trailing_empty_string_cells() {
+        let mut range = Range::new((1, 0), (3, 1));
+        range.set_value((1, 0), Data::String("标题".into()));
+        range.set_value((2, 0), Data::String("合计".into()));
+        range.set_value((3, 0), Data::String(String::new()));
+        let sheet = SheetGrid {
+            name: "Sheet1".into(),
+            range,
+        };
+        assert_eq!(sheet.last_value_row(), Some(3));
     }
 
     #[test]

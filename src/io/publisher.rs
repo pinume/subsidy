@@ -78,12 +78,17 @@ pub fn publish(output_dir: &Path, filename: &str, temp: &Path) -> Result<PathBuf
                 std::io::Error::other(format!("临时文件不是非空文件：{}", temp.display())).into(),
             );
         }
-        if target.try_exists()? && !std::fs::symlink_metadata(&target)?.file_type().is_file() {
-            return Err(std::io::Error::other(format!(
-                "正式结果不是普通文件：{}",
-                target.display()
-            ))
-            .into());
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(std::io::Error::other(format!(
+                    "正式结果不是普通文件：{}",
+                    target.display()
+                ))
+                .into());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
         operation("replace", || std::fs::rename(temp, &target))?;
         Ok(())
@@ -194,5 +199,21 @@ mod tests {
             inject(&[]);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_dangling_symlink_target() {
+        let dir = unique_temp_path("publisher-dangling-symlink");
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join("sample.xlsx");
+        std::os::unix::fs::symlink(dir.join("missing.xlsx"), &target).unwrap();
+        let temp = temp_path(&dir, "sample");
+        std::fs::write(&temp, b"new").unwrap();
+        let error = publish(&dir, "sample.xlsx", &temp).unwrap_err().to_string();
+        assert!(error.contains("不是普通文件"), "{error}");
+        assert!(!temp.exists());
+        assert!(std::fs::symlink_metadata(&target).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

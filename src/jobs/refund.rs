@@ -588,7 +588,7 @@ fn run_refund(config: &RefundConfig, input_dir: &Path) -> Result<Table, ProcessE
     })
 }
 
-/// 按`商户订单号`、`交易参考号`分别汇总回款明细"正常区域"（排除第7.5/8.5节
+/// 按`商户订单号`、`交易参考号`分别汇总回款明细"正常区域"（排除第7.5/8.6节
 /// 沉底的粉色重复记录）全部`补贴金额`（未去重，格式化为两位小数文本以统一比较）。
 pub(crate) struct RefundSubsidyIndex {
     by_order: MultiValueIndex,
@@ -609,10 +609,8 @@ impl RefundSubsidyIndex {
             let Value::Decimal(subsidy) = &row.values[SUBSIDY_AMOUNT] else {
                 continue;
             };
-            // 统一为两位小数再转文本，避免 100 与 100.00 被当成两个不同金额。
-            let mut cents = crate::utils::numbers::round_cents(*subsidy);
-            cents.rescale(2);
-            let subsidy_text = cents.to_string();
+            // 归一化尾随零后再转文本，避免 100 与 100.00 被当成不同金额，同时不静默舍入超两位小数。
+            let subsidy_text = subsidy.normalize().to_string();
 
             if let Value::Text(order_no) = &row.values[MERCHANT_ORDER] {
                 by_order.insert(order_no.clone(), subsidy_text.clone());
@@ -1552,5 +1550,32 @@ mod tests {
         assert_eq!(table.rows[0].values[2], Value::Empty);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn subsidy_index_normalizes_trailing_zeros_without_rounding_sub_cent_values() {
+        let make_row = |order: &str, reference: &str, amount: &str| {
+            let mut values = vec![Value::Empty; OUTPUT_FIELDS.len()];
+            values[MERCHANT_ORDER] = Value::Text(order.to_string());
+            values[REFERENCE] = Value::Text(reference.to_string());
+            values[SUBSIDY_AMOUNT] = Value::Decimal(Decimal::from_str(amount).unwrap());
+            Row { values, fill: None }
+        };
+        let table = Table {
+            columns: output_columns(),
+            rows: vec![
+                make_row("ORD-SAME", "REF-SAME", "100"),
+                make_row("ORD-SAME", "REF-SAME", "100.00"),
+                make_row("ORD-DIFF", "REF-DIFF", "100.004"),
+                make_row("ORD-DIFF", "REF-DIFF", "100.001"),
+            ],
+        };
+        let index = RefundSubsidyIndex::from_table(&table);
+        assert_eq!(
+            index.matched("ORD-SAME", ""),
+            Some(Decimal::from_str("100").unwrap())
+        );
+        // 超过两位小数的不同金额不得经静默舍入合并为一个无歧义值。
+        assert_eq!(index.matched("ORD-DIFF", ""), None);
     }
 }

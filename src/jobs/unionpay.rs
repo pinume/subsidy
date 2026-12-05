@@ -76,32 +76,32 @@ pub(crate) const D1_NOTICE: &str =
 /// 一条有效的门店银联交易明细（已排除首行汇总、表头及末行提示）。
 #[derive(Debug)]
 pub(crate) struct UnionPayRecord {
-    pub settlement_date: Value,
-    pub transaction_time: Value,
-    pub terminal_no: String,
-    pub transaction_type: String,
-    pub card_no: String,
-    pub transaction_amount: Option<Decimal>,
-    pub settlement_amount: Option<Decimal>,
-    pub fee: Option<Decimal>,
-    pub t0_fee: Option<Decimal>,
-    pub d1_fee: Option<Decimal>,
-    pub serial_no: String,
-    pub retrieval_no: String,
-    pub card_type: String,
-    pub issuing_bank: String,
-    pub merchant_no: String,
-    pub merchant_name: String,
-    pub branch_short_name: String,
-    pub merchant_order_no: String,
-    pub acquirer_order_no: String,
-    pub transaction_method: String,
-    pub branch: String,
-    pub discount_amount: Option<Decimal>,
-    pub installment_fee: Option<Decimal>,
-    pub payment_note: String,
-    pub remark: String,
-    pub buyer_id: String,
+    settlement_date: Value,
+    transaction_time: Value,
+    terminal_no: String,
+    transaction_type: String,
+    card_no: String,
+    transaction_amount: Option<Decimal>,
+    settlement_amount: Option<Decimal>,
+    fee: Option<Decimal>,
+    t0_fee: Option<Decimal>,
+    d1_fee: Option<Decimal>,
+    serial_no: String,
+    retrieval_no: String,
+    card_type: String,
+    issuing_bank: String,
+    merchant_no: String,
+    merchant_name: String,
+    branch_short_name: String,
+    merchant_order_no: String,
+    acquirer_order_no: String,
+    transaction_method: String,
+    branch: String,
+    discount_amount: Option<Decimal>,
+    installment_fee: Option<Decimal>,
+    payment_note: String,
+    remark: String,
+    buyer_id: String,
 }
 
 /// 文件名须匹配`89813014812B06R_MX_*`或`89813015722APT1_MX_*`，并使用支持的扩展名。
@@ -149,8 +149,26 @@ fn read_record(
     };
 
     Ok(UnionPayRecord {
-        settlement_date: cell_date_or_text(&cells[0]),
-        transaction_time: cell_datetime_or_text(&cells[1]),
+        settlement_date: cell_date_or_text(&cells[0]).map_err(|detail| {
+            data_error(
+                file,
+                sheet_name,
+                row,
+                HEADERS[0],
+                cells[0].to_string(),
+                detail,
+            )
+        })?,
+        transaction_time: cell_datetime_or_text(&cells[1]).map_err(|detail| {
+            data_error(
+                file,
+                sheet_name,
+                row,
+                HEADERS[1],
+                cells[1].to_string(),
+                detail,
+            )
+        })?,
         terminal_no: text_at(3)?,
         transaction_type: text_at(4)?,
         card_no: text_at(5)?,

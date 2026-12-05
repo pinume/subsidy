@@ -5,7 +5,7 @@ pub fn round_cents(value: Decimal) -> Decimal {
     value.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
 }
 
-/// 第 7.3/8.4/10.7 节的浮点尾差规则：与最近两位小数的差不超过`0.000001`时，
+/// 第 10.4/10.7 节的浮点尾差规则：与最近两位小数的差不超过`0.000001`时，
 /// 返回该两位小数值；否则返回`None`，由调用方按数据异常终止处理并报告上下文。
 pub fn to_cents(value: Decimal) -> Option<Decimal> {
     let rounded = round_cents(value);

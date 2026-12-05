@@ -124,6 +124,22 @@ fn real_dataset_invariants() {
         assert_eq!(number(row, 6), number(row, 2) + number(row, 4));
     }
     assert!((number(8, 5) - (number(6, 5) - number(7, 5))).abs() < 0.0001);
+    assert_eq!(number(8, 6), number(6, 6) - number(7, 6));
+    // 未上传 = 未回款 - 审核通过未回款 - 待审核 - 审核失败（§4.1.1）。
+    for (amt_col, cnt_col) in [(1, 2), (3, 4), (5, 6)] {
+        let expected_amt =
+            number(8, amt_col) - number(10, amt_col) - number(11, amt_col) - number(12, amt_col);
+        assert!((number(13, amt_col) - expected_amt).abs() < 0.0001);
+        assert_eq!(
+            number(13, cnt_col),
+            number(8, cnt_col) - number(10, cnt_col) - number(11, cnt_col) - number(12, cnt_col)
+        );
+    }
+    // 表二（结构与比率分析）：合计发生额占比为 100%（非零发生额时），金额与表一对应。
+    assert!((number(18, 5) - number(6, 5)).abs() < 0.0001);
+    assert!((number(18, 6) - 1.0).abs() < 0.0001);
+    assert!((number(19, 5) - number(7, 5)).abs() < 0.0001);
+    assert!((number(20, 5) - (number(7, 5) + number(10, 5))).abs() < 0.0001);
     let mut coupons = open_workbook_auto(cleaned.join("销售用券情况统计.xlsx")).unwrap();
     let coupons = coupons.worksheet_range_at(0).unwrap().unwrap();
     let subsidy_total: f64 = coupons
@@ -133,7 +149,43 @@ fn real_dataset_invariants() {
         .sum();
     assert!((number(6, 5) * 10000.0 - subsidy_total).abs() < 0.01);
 
-    assert!(wb1.worksheet_range("品类品牌汇总").unwrap().height() > 5);
+    let r_cat = wb1.worksheet_range("品类品牌汇总").unwrap();
+    assert!(r_cat.height() > 5);
+    assert_eq!(r_cat.width(), 12);
+
+    // 异常发票明细：按匹配单据号（第8列）升序，空值置后。
+    let r_inv_anom = wb1.worksheet_range("异常发票明细").unwrap();
+    assert_eq!(r_inv_anom.width(), 8);
+    let inv_doc_keys: Vec<_> = r_inv_anom
+        .rows()
+        .skip(5)
+        .map(|row| {
+            let value = row[7].to_string();
+            (value.is_empty(), value)
+        })
+        .collect();
+    assert!(inv_doc_keys.windows(2).all(|pair| pair[0] <= pair[1]));
+
+    // 国补发生情况：固定 13 品牌组 × 4 列 = 52 列，每组 未回款 = 使用金额 - 已回款。
+    let r_occ_brand = wb1.worksheet_range("国补发生情况").unwrap();
+    assert_eq!(r_occ_brand.height(), 6);
+    assert_eq!(r_occ_brand.width(), 52);
+    for group in 0..13 {
+        let base = group * 4;
+        let used = r_occ_brand
+            .get_value((5, base))
+            .and_then(DataType::as_f64)
+            .unwrap();
+        let paid = r_occ_brand
+            .get_value((5, base + 1))
+            .and_then(DataType::as_f64)
+            .unwrap();
+        let unpaid = r_occ_brand
+            .get_value((5, base + 2))
+            .and_then(DataType::as_f64)
+            .unwrap();
+        assert!((unpaid - (used - paid)).abs() < 0.01);
+    }
 
     // 审核失败明细的笔数与汇总一致；家电电脑区块按商品名称排序、空值置后。
     let r_fail = wb1.worksheet_range("审核失败明细").unwrap();
@@ -210,7 +262,7 @@ fn real_dataset_invariants() {
     assert!(matches!(r_final.get_value((1, 1)), Some(Data::DateTime(_))));
     for row in r_final.rows().skip(1) {
         let red = row[26].to_string();
-        assert!(["是", "否", ""].contains(&red.as_str()), "红冲列 {red}");
+        assert!(["是", ""].contains(&red.as_str()), "红冲列 {red}");
         // 红冲判断依赖最终发票号。
         assert!(red.is_empty() || !row[25].to_string().is_empty());
     }
@@ -238,12 +290,9 @@ fn real_dataset_invariants() {
     let coupons_before = std::fs::read(&coupons).unwrap();
     let ledgers = ["家电台账.xlsx", "数码台账.xlsx"].map(|name| out_dir.join(name));
     let ledgers_before = ledgers.each_ref().map(|path| std::fs::read(path).unwrap());
-    for entry in std::fs::read_dir(&input).unwrap() {
-        let path = entry.unwrap().path();
+    for path in files_matching(&input, |stem| stem.starts_with("发票_")) {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if name.starts_with("发票_") && (name.ends_with(".xlsx") || name.ends_with(".xls")) {
-            std::fs::rename(&path, path.with_file_name(format!("{name}.bak"))).unwrap();
-        }
+        std::fs::rename(&path, path.with_file_name(format!("{name}.bak"))).unwrap();
     }
     let result = run_cli(&root);
     let log = String::from_utf8_lossy(&result.stdout);
@@ -490,22 +539,36 @@ fn column(header: &[String], names: &[&str], location: &str) -> Option<usize> {
 }
 
 fn files_matching(input: &Path, matches: impl Fn(&str) -> bool) -> Vec<PathBuf> {
-    let mut files: Vec<_> = std::fs::read_dir(input)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            let Some(stem) = path.file_stem().and_then(|name| name.to_str()) else {
-                return false;
-            };
-            path.is_file()
-                && !stem.starts_with("~$")
-                && matches(stem)
-                && match path.extension().and_then(|ext| ext.to_str()) {
-                    Some("xlsx") => true,
-                    Some("xls") => !path.with_extension("xlsx").is_file(),
-                    _ => false,
-                }
-        })
+    let mut entries = Vec::new();
+    let mut xlsx_stems = HashSet::new();
+    for entry in std::fs::read_dir(input).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with("~$") {
+            continue;
+        }
+        let Some((stem, ext)) = name.rsplit_once('.') else {
+            continue;
+        };
+        let is_xlsx = ext.eq_ignore_ascii_case("xlsx");
+        let is_xls = ext.eq_ignore_ascii_case("xls");
+        if (!is_xlsx && !is_xls) || !matches(stem) {
+            continue;
+        }
+        if is_xlsx {
+            xlsx_stems.insert(stem.to_string());
+        }
+        entries.push((stem.to_string(), is_xlsx, path));
+    }
+    let mut files: Vec<_> = entries
+        .into_iter()
+        .filter(|(stem, is_xlsx, _)| *is_xlsx || !xlsx_stems.contains(stem))
+        .map(|(_, _, path)| path)
         .collect();
     files.sort();
     files
@@ -715,27 +778,28 @@ fn run_cli(root: &std::path::Path) -> std::process::Output {
 }
 
 fn assert_return_trace(input: &std::path::Path, cleaned: &std::path::Path) {
-    let mut source = ["收款单统计.xlsx", "收款单统计.xls"]
+    let mut source = files_matching(input, |stem| stem == "收款单统计")
         .into_iter()
-        .map(|name| input.join(name))
-        .find(|path| path.is_file())
+        .next()
         .map(|path| open_workbook_auto(path).unwrap())
         .expect("应提供收款单统计源文件");
     let source = source.worksheet_range_at(0).unwrap().unwrap();
     let mut receipts = open_workbook_auto(cleaned.join("收款单统计.xlsx")).unwrap();
     let receipts = receipts.worksheet_range_at(0).unwrap().unwrap();
     let rows: Vec<_> = receipts.rows().skip(1).collect();
-    // 源表列序可能变化，与生产代码一样按表头名称定位。
-    let category = source
-        .rows()
-        .nth(1)
-        .and_then(|header| header.iter().position(|cell| *cell == "销售类别"))
+    // 源表列序可能变化，按 0 基绝对坐标（第 2 行表头 row=1、第 3 行起明细 row=2+index）及表头名称定位。
+    let category = header_names(&source, 1)
+        .iter()
+        .position(|header| header == "销售类别")
         .expect("收款单源表第2行应有销售类别");
-    let categories: Vec<_> = source
-        .rows()
-        .skip(2)
-        .take(rows.len())
-        .map(|row| row[category].to_string())
+    let categories: Vec<_> = (0..rows.len())
+        .map(|index| {
+            let cells = absolute_row(&source, 2 + index as u32);
+            cells
+                .get(category)
+                .map(ToString::to_string)
+                .unwrap_or_default()
+        })
         .collect();
     let mut children: HashMap<String, Vec<usize>> = HashMap::new();
     for (index, row) in rows.iter().enumerate() {

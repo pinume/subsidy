@@ -4,7 +4,7 @@ use rust_xlsxwriter::Workbook;
 use std::path::Path;
 
 use super::data::{CellKind, CommonInputs, ReportColumn, SheetData};
-use super::excel::{ReportError, ReportSheetBuilder, is_date_cell};
+use super::excel::{ReportError, ReportSheetBuilder, is_blank_cell, is_date_cell};
 use super::reader::{HeaderMap, cell_to_string};
 use super::reconciler::TransactionReconciler;
 use super::styles::StylePool;
@@ -415,7 +415,7 @@ fn build_store_upload_sheet(
         let no_col = up.header.require("发票号码", label)?;
         for row in &up[1..] {
             let date = &row[date_col];
-            let fixed = (!matches!(date, Data::Empty) && !is_date_cell(date))
+            let fixed = (!is_blank_cell(date) && !is_date_cell(date))
                 .then(|| invoice_dates.get(cell_to_string(&row[no_col]).trim()))
                 .flatten();
             match fixed {
@@ -998,6 +998,11 @@ mod tests {
                         ("开票日期", "2026-05-01"),
                     ],
                     &[("商户号", "89813015722APT1"), ("发票号码", "A4")],
+                    &[
+                        ("商户号", "89813015722APT1"),
+                        ("发票号码", "A4"),
+                        ("开票日期", "   "),
+                    ],
                 ][..],
             ),
             (
@@ -1068,9 +1073,10 @@ mod tests {
         assert_eq!(day(2).as_deref(), Some("2026-10-08"));
         assert_eq!(day(3).as_deref(), Some("2026-05-01"));
         assert_eq!(cell_to_string(&date(4)), "");
-        assert_eq!(date(5), "坏日期");
-        assert_eq!(date(6), "冲突");
-        assert_eq!(day(7).as_deref(), Some("2026-09-09"));
+        assert_eq!(cell_to_string(&date(5)), "");
+        assert_eq!(date(6), "坏日期");
+        assert_eq!(date(7), "冲突");
+        assert_eq!(day(8).as_deref(), Some("2026-09-09"));
 
         let col = inputs
             .app_upload

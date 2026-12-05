@@ -10,7 +10,7 @@ use std::path::Path;
 use zip::ZipArchive;
 
 /// Read all rows from the first sheet of an Excel file.
-pub fn read_sheet_rows(path: &Path) -> Result<Vec<Vec<Data>>, String> {
+pub(crate) fn read_sheet_rows(path: &Path) -> Result<Vec<Vec<Data>>, String> {
     let mut workbook =
         open_workbook_auto(path).map_err(|e| format!("打开文件 {:?} 失败: {}", path, e))?;
     let sheet_names = workbook.sheet_names();
@@ -42,7 +42,7 @@ pub(crate) fn take_read_paths() -> Vec<std::path::PathBuf> {
 
 /// Dynamic header mapper for finding columns by name or alias.
 #[derive(Debug, Clone)]
-pub struct HeaderMap {
+pub(crate) struct HeaderMap {
     // column name (lowercase) -> list of 0-based column indices
     map: HashMap<String, Vec<usize>>,
 }
@@ -86,7 +86,7 @@ impl HeaderMap {
 }
 
 /// Extract unique non-empty merchant code from rows, ensuring consistency across data rows
-pub fn extract_unique_merchant_code(
+pub(crate) fn extract_unique_merchant_code(
     rows: &[Vec<Data>],
     header: &HeaderMap,
     file_label: &str,
@@ -121,7 +121,7 @@ pub fn extract_unique_merchant_code(
 }
 
 /// Convert calamine cell data to clean String
-pub fn cell_to_string(cell: &Data) -> String {
+pub(crate) fn cell_to_string(cell: &Data) -> String {
     match cell {
         Data::Empty => String::new(),
         Data::String(s) => s.trim().to_string(),
@@ -152,7 +152,7 @@ pub fn cell_to_string(cell: &Data) -> String {
 /// 浮点单元格使用`Decimal::from_f64`（与清洗层一致），不用`from_f64_retain`：后者保留
 /// 二进制尾差，会使理论为零的累计值通不过`is_zero()`。`from_f64`按约15位有效数字规整，
 /// 超过该精度的数值会被舍弃。
-pub fn cell_to_decimal(cell: &Data) -> Option<Decimal> {
+pub(crate) fn cell_to_decimal(cell: &Data) -> Option<Decimal> {
     match cell {
         Data::Empty => None,
         Data::Int(i) => Some(Decimal::from(*i)),
@@ -165,7 +165,7 @@ pub fn cell_to_decimal(cell: &Data) -> Option<Decimal> {
 
 /// Extract 1-indexed row numbers that have cell fill color matching any of `target_hexes` in a single pass.
 /// Returns a map of cleaned uppercase hex string -> Set of row numbers.
-pub fn get_colored_row_indices_multi(
+pub(crate) fn get_colored_row_indices_multi(
     path: &Path,
     target_hexes: &[&str],
 ) -> Result<HashMap<String, HashSet<u32>>, String> {
@@ -319,7 +319,10 @@ pub fn get_colored_row_indices_multi(
 }
 
 /// Extract 1-indexed row numbers that have cell fill color matching `target_hex`
-pub fn get_colored_row_indices(path: &Path, target_hex: &str) -> Result<HashSet<u32>, String> {
+pub(crate) fn get_colored_row_indices(
+    path: &Path,
+    target_hex: &str,
+) -> Result<HashSet<u32>, String> {
     let clean = target_hex.trim_start_matches('#').to_uppercase();
     let mut map = get_colored_row_indices_multi(path, &[target_hex])?;
     Ok(map.remove(&clean).unwrap_or_default())

@@ -22,7 +22,8 @@ pub enum Category {
 
 pub(crate) mod context;
 pub(crate) mod multi_value_index;
-pub use context::{MatchStats, PipelineContext};
+pub(crate) use context::MatchStats;
+pub use context::PipelineContext;
 pub(crate) use multi_value_index::{MultiValueIndex, PriorityOutcome};
 
 pub(crate) const MERCHANT_DIGITAL: &str = "89813014812B06R";
@@ -99,30 +100,38 @@ pub(crate) fn cell_amount(cell: &RawCell) -> Result<Option<Decimal>, String> {
 }
 
 /// 日期字段：源值为 Excel 日期序列值或`yyyymmdd`文本；无法识别时保留原值，不猜测修正
-/// （第 5、6 节的通用豁免）。
-pub(crate) fn cell_date_or_text(cell: &RawCell) -> Value {
-    if let RawCell::DateTime(serial) = cell {
-        return dates::date_from_serial(*serial)
-            .map_or_else(|| Value::Text(cell.to_string()), Value::Date);
+/// （第 5、6 节的通用豁免）。按第 1.3 节遇到 Excel 错误值时返回异常。
+pub(crate) fn cell_date_or_text(cell: &RawCell) -> Result<Value, String> {
+    match cell {
+        RawCell::Error(error) => Err(format!("单元格存在 Excel 错误值：{error}")),
+        RawCell::DateTime(serial) => Ok(dates::date_from_serial(*serial)
+            .map_or_else(|| Value::Text(cell.to_string()), Value::Date)),
+        _ => {
+            let text = cell.to_string();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(Value::Empty);
+            }
+            Ok(dates::parse_yyyymmdd(trimmed).map_or(Value::Text(text), Value::Date))
+        }
     }
-    let text = cell.to_string();
-    if text.trim().is_empty() {
-        return Value::Empty;
-    }
-    dates::parse_yyyymmdd(&text).map_or(Value::Text(text), Value::Date)
 }
 
 /// 日期时间字段：保留到秒；无法识别时保留原值，不猜测修正（第 5、6 节的通用豁免）。
-pub(crate) fn cell_datetime_or_text(cell: &RawCell) -> Value {
-    if let RawCell::DateTime(serial) = cell {
-        return dates::datetime_from_serial(*serial)
-            .map_or_else(|| Value::Text(cell.to_string()), Value::DateTime);
+/// 按第 1.3 节遇到 Excel 错误值时返回异常。
+pub(crate) fn cell_datetime_or_text(cell: &RawCell) -> Result<Value, String> {
+    match cell {
+        RawCell::Error(error) => Err(format!("单元格存在 Excel 错误值：{error}")),
+        RawCell::DateTime(serial) => Ok(dates::datetime_from_serial(*serial)
+            .map_or_else(|| Value::Text(cell.to_string()), Value::DateTime)),
+        _ => {
+            let text = cell.to_string();
+            if text.trim().is_empty() {
+                return Ok(Value::Empty);
+            }
+            Ok(dates::parse_date_text(&text).map_or(Value::Text(text), Value::DateTime))
+        }
     }
-    let text = cell.to_string();
-    if text.trim().is_empty() {
-        return Value::Empty;
-    }
-    dates::parse_date_text(&text).map_or(Value::Text(text), Value::DateTime)
 }
 
 /// 数据异常错误的统一构造函数：文件名、工作表名、行号、字段名、原始值、异常说明。
@@ -374,5 +383,18 @@ mod tests {
         assert_eq!(text_value(String::new()), Value::Empty);
         assert_eq!(text_value("x".to_string()), Value::Text("x".to_string()));
         assert_eq!(amount_value(None), Value::Empty);
+    }
+
+    #[test]
+    fn cell_temporal_or_text_rejects_excel_error_and_trims_yyyymmdd() {
+        let error = RawCell::Error("#N/A".to_string());
+        assert!(cell_date_or_text(&error).is_err());
+        assert!(cell_datetime_or_text(&error).is_err());
+        assert_eq!(
+            cell_date_or_text(&RawCell::Text(" 20260914 ".to_string())),
+            Ok(Value::Date(
+                chrono::NaiveDate::from_ymd_opt(2026, 9, 14).unwrap()
+            ))
+        );
     }
 }

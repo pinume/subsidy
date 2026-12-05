@@ -44,7 +44,7 @@ const STD_CATEGORIES: [(&str, &[&str]); 7] = [
     ),
 ];
 
-pub fn div_pct(num: Decimal, den: Decimal) -> f64 {
+pub(crate) fn div_pct(num: Decimal, den: Decimal) -> f64 {
     if den.is_zero() {
         0.0
     } else {
@@ -105,7 +105,7 @@ pub(crate) struct SummaryMetrics {
     wait: MetricRow,
     fail: MetricRow,
     unup: MetricRow,
-    /// 实时清分UUID与状态都重复、只计一次的上传记录数。
+    /// 按实时清分UUID取更新时间最新后去重掉的上传记录数（含同状态重复及已被更新记录取代的旧状态）。
     duplicate_uploads: usize,
 }
 
@@ -675,12 +675,36 @@ impl DetailSection {
         Ok(rows)
     }
 
-    /// 异常发票输出前 8 列。
+    /// 异常发票按第 4.5.1 节规定的 8 个字段名定位输出。
     fn invoices(invoices: &SheetData, rows: Vec<&Vec<Data>>) -> Result<Self, String> {
-        if invoices[0].len() < 8 {
-            return Err("发票明细.xlsx: 表头不足 8 列".to_string());
-        }
-        Ok(Self::leading_columns(invoices, 8, rows))
+        const HEADERS: [&str; 8] = [
+            "开票时间",
+            "开票类型",
+            "数电发票号码",
+            "购方名称",
+            "主要商品名称",
+            "备注信息",
+            "开票状态",
+            "匹配单据号",
+        ];
+        let indices: Vec<usize> = HEADERS
+            .iter()
+            .map(|name| invoices.header.require(name, "发票明细.xlsx"))
+            .collect::<Result<_, _>>()?;
+        let rows = rows
+            .into_iter()
+            .map(|row| {
+                indices
+                    .iter()
+                    .map(|&col| row.get(col).cloned().unwrap_or(Data::Empty))
+                    .collect()
+            })
+            .collect();
+        Ok(Self {
+            headers: HEADERS.iter().map(|s| (*s).to_string()).collect(),
+            rows,
+            unique_highlight: None,
+        })
     }
 }
 
@@ -1066,11 +1090,11 @@ mod tests {
                     "匹配单据号",
                     "数电发票号码",
                     "主要商品名称",
-                    "4",
-                    "5",
-                    "6",
-                    "7",
-                    "8",
+                    "开票时间",
+                    "开票类型",
+                    "购方名称",
+                    "备注信息",
+                    "开票状态",
                 ],
                 &["DOC2", "INV2", "美的空调"],
                 &["DOC1", "INV1", "海尔冰箱"],
@@ -1110,9 +1134,11 @@ mod tests {
         assert_eq!(column(dig, 9), ["EM2", "EM6"]);
 
         // 3. Invoices sorted by doc_no ascending with empty last (DOC1 < DOC2 < empty)
+        // 并按 §4.5.1 字段名映射列序（匹配单据号在第 8 列，下标 7）。
         let invoices = datasets.invoices();
         assert_eq!(invoices.headers().len(), 8);
-        assert_eq!(column(invoices, 0), ["DOC1", "DOC2", ""]);
+        assert_eq!(invoices.headers()[7], "匹配单据号");
+        assert_eq!(column(invoices, 7), ["DOC1", "DOC2", ""]);
 
         // 4. Refund grouped: duplicates first (R_DUP, R_DUP), singletons second (R_SINGLE), empty last
         let [app_refund, dig_refund] = datasets.refunds();

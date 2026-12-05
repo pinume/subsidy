@@ -197,7 +197,7 @@ impl Job for CouponsJob {
         // 的全部校验（最新文件选择、表头、逐行解析）。
         let invoice_index = ctx.invoice_index(input_dir)?;
         // 备注：缺失或结构异常时同样必须停止，直接复用 receipts::load_records 的全部
-        // 校验（表头、末行合计结构）及其已算好的第 9.5 节三阶段备注。
+        // 校验（表头、末行合计结构）及其已算好的第 9.5 节退货链备注。
         let receipts_index = ctx.receipts_index(input_dir)?;
         // 备注兜底：缺失或结构异常时同样必须停止，直接复用已上传家电电脑/已上传数码
         // 两个 Job 各自的全部校验（文件发现、表头、第26列起字段解析）。
@@ -324,15 +324,15 @@ impl<'a> SalesCouponReconciler<'a> {
         let quantity = quantity_of(record.subsidy);
         let match_doc_no = build_match_doc_no(&record.doc_date, &record.doc_no);
         let reference = reference_outcome(&record.summary, self.authority)
-            .into_unique(&mut self.stats.ambiguous[MatchStats::AMB_REFERENCE]);
+            .into_unique(self.stats.ambiguous_counter(MatchStats::AMB_REFERENCE));
         let invoice_no = self
             .invoice_index
             .resolve(Some(&match_doc_no))
-            .into_unique(&mut self.stats.ambiguous[MatchStats::AMB_INVOICE_NO]);
+            .into_unique(self.stats.ambiguous_counter(MatchStats::AMB_INVOICE_NO));
         let receipts_hit = self
             .receipts_index
             .resolve(Some(&match_doc_no))
-            .into_unique(&mut self.stats.ambiguous[MatchStats::AMB_RECEIPTS]);
+            .into_unique(self.stats.ambiguous_counter(MatchStats::AMB_RECEIPTS));
         let fill = receipts_hit.is_some().then_some(Fill::Pink);
 
         let identity = crate::utils::product::ProductIdentity::from_sales(
@@ -350,14 +350,14 @@ impl<'a> SalesCouponReconciler<'a> {
             None => match uploaded.matched(
                 reference.as_deref(),
                 invoice_no.as_deref(),
-                &mut self.stats.ambiguous[MatchStats::AMB_UPLOAD_STATUS],
+                self.stats.ambiguous_counter(MatchStats::AMB_UPLOAD_STATUS),
             ) {
                 Some((UploadKey::Reference, status)) => (MatchStats::HIT_REFERENCE, Some(status)),
                 Some((UploadKey::InvoiceNo, status)) => (MatchStats::HIT_INVOICE, Some(status)),
                 None => (MatchStats::NOT_UPLOADED, None),
             },
         };
-        self.stats.hits[hit_kind] += 1;
+        self.stats.record_hit(hit_kind);
 
         // 10.12.3 节：两阶段均未命中（含歧义、空键）时，备注固定填“未上传”，不沉底不填色；
         // 空值从不参与前两阶段的匹配，这里只是给最终仍为空的结果一个统一的文本标记。
@@ -393,7 +393,7 @@ impl<'a> SalesCouponReconciler<'a> {
             rows.into_iter().partition(|r| r.fill != Some(Fill::Pink));
         top.extend(bottom);
 
-        assert_eq!(self.stats.hits.iter().sum::<usize>(), top.len());
+        assert_eq!(self.stats.total_hits(), top.len());
         Table {
             columns: output_columns(),
             rows: top,
@@ -499,18 +499,43 @@ fn reference_outcome(summary: &str, authority: &HashSet<String>) -> PriorityOutc
         PriorityOutcome::NoHit => {}
         outcome => return outcome,
     }
-    PriorityOutcome::resolve(
-        summary
-            .split(|ch: char| !ch.is_ascii_digit())
-            .filter(|digits| digits.len() == 11)
-            .map(|digits| format!("{digits}N"))
-            .filter(|candidate| authority.contains(candidate)),
-    )
+    PriorityOutcome::resolve(eleven_digit_hits(summary, authority))
 }
 
 fn reference_pattern() -> &'static Regex {
     static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9]{11}N").unwrap());
     &RE
+}
+
+fn eleven_digit_pattern() -> &'static Regex {
+    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9]{11}").unwrap());
+    &RE
+}
+
+/// 第 2 级（§10.6.2）：读取完整连续的 11 位数字并补大写 `N`；前导不得紧邻 ASCII 字母/数字，
+/// 后续连续 ASCII 字母/数字串须为空或已确认非标准尾缀（`W`、`M`、`n`、`nN`、`H`、`B`）。
+fn eleven_digit_hits<'a>(
+    summary: &'a str,
+    authority: &'a HashSet<String>,
+) -> impl Iterator<Item = String> + 'a {
+    eleven_digit_pattern()
+        .find_iter(summary)
+        .filter(move |m| {
+            let before_ok = summary[..m.start()]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            if !before_ok {
+                return false;
+            }
+            let tail_len = summary[m.end()..]
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .unwrap_or(summary.len() - m.end());
+            let tail = &summary[m.end()..m.end() + tail_len];
+            tail.is_empty() || matches!(tail, "W" | "M" | "n" | "nN" | "H" | "B")
+        })
+        .map(|m| format!("{}N", m.as_str()))
+        .filter(move |candidate| authority.contains(candidate))
 }
 
 /// 第 1 级：原样提取完整`[0-9]{11}N`片段，前后不得紧邻数字或字母。
@@ -567,7 +592,7 @@ mod tests {
             &mut stats,
         );
         assert_eq!(row.values[10], Value::Text("未上传".into()));
-        assert_eq!(stats.ambiguous[MatchStats::AMB_UPLOAD_STATUS], 1);
+        assert_eq!(stats.ambiguous_count(MatchStats::AMB_UPLOAD_STATUS), 1);
     }
 
     /// 第10.12.2节：参考号歧义按未命中处理，降级到数电发票号码匹配。
@@ -613,8 +638,8 @@ mod tests {
         let mut stats = MatchStats::default();
         let row = upload_stage_row(&conflicting_reference(), &by_invoice, &mut stats);
         assert_eq!(row.values[10], Value::Text("待审核".into()));
-        assert_eq!(stats.hits, [0, 0, 1, 0]);
-        assert_eq!(stats.ambiguous[MatchStats::AMB_UPLOAD_STATUS], 1);
+        assert_eq!(stats.hits(), [0, 0, 1, 0]);
+        assert_eq!(stats.ambiguous_count(MatchStats::AMB_UPLOAD_STATUS), 1);
     }
 
     #[test]
@@ -625,8 +650,8 @@ mod tests {
         let mut stats = MatchStats::default();
         let row = upload_stage_row(&by_reference, &MultiValueIndex::new(), &mut stats);
         assert_eq!(row.values[10], Value::Text("已回款".into()));
-        assert_eq!(stats.hits, [0, 1, 0, 0]);
-        assert_eq!(stats.ambiguous[MatchStats::AMB_UPLOAD_STATUS], 0);
+        assert_eq!(stats.hits(), [0, 1, 0, 0]);
+        assert_eq!(stats.ambiguous_count(MatchStats::AMB_UPLOAD_STATUS), 0);
     }
 
     #[test]
@@ -637,7 +662,7 @@ mod tests {
         let mut stats = MatchStats::default();
         let row = upload_stage_row(&conflicting_reference(), &by_invoice, &mut stats);
         assert_eq!(row.values[10], Value::Text("未上传".into()));
-        assert_eq!(stats.ambiguous[MatchStats::AMB_UPLOAD_STATUS], 1);
+        assert_eq!(stats.ambiguous_count(MatchStats::AMB_UPLOAD_STATUS), 1);
     }
 
     #[test]
@@ -685,6 +710,31 @@ mod tests {
             extract_reference("单号16867252734完成", &authority),
             Some("16867252734N".to_string())
         );
+        // 第 2 级允许已确认非标准尾缀，但不得绕过第 1 级边界守卫从更长字母数字串中截取。
+        for valid in [
+            "16867252734W",
+            "16867252734M",
+            "16867252734n",
+            "16867252734nN",
+            "16867252734H",
+            "16867252734B",
+            "册号0002953.16867252734W",
+        ] {
+            assert_eq!(
+                extract_reference(valid, &authority),
+                Some("16867252734N".to_string()),
+                "{valid}"
+            );
+        }
+        for rejected in [
+            "摘要16867252734N9末尾",
+            "SN16867252734",
+            "ABC16867252734N",
+            "16867252734XYZ99",
+            "168672527345",
+        ] {
+            assert_eq!(extract_reference(rejected, &authority), None, "{rejected}");
+        }
     }
 
     #[test]
@@ -1862,8 +1912,8 @@ mod tests {
         assert_eq!(table.rows[1].values[10], Value::Text("发票号状态".into()));
         assert_eq!(table.rows[2].values[10], Value::Text("未上传".into()));
         let stats = ctx.stats().unwrap();
-        assert_eq!(stats.hits, [1, 1, 1, 1]);
-        assert_eq!(stats.ambiguous, [0; 4]);
+        assert_eq!(stats.hits(), [1, 1, 1, 1]);
+        assert_eq!(stats.ambiguous(), [0; 4]);
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
@@ -1912,8 +1962,8 @@ mod tests {
             );
             assert_eq!(row.fill, None);
         }
-        assert_eq!(stats.hits, [0, 1, 0, 1]);
-        assert_eq!(stats.ambiguous, [1, 2, 2, 0]);
+        assert_eq!(stats.hits(), [0, 1, 0, 1]);
+        assert_eq!(stats.ambiguous(), [1, 2, 2, 0]);
     }
 
     #[test]
@@ -2039,7 +2089,7 @@ mod tests {
 
         // Check stats
         let stats = reconciler.stats();
-        assert_eq!(stats.hits, [1, 2, 1, 1]); // Stage1: 1, Stage2: 2, Stage3: 1, Stage4: 1
-        assert_eq!(stats.ambiguous, [0, 0, 0, 0]);
+        assert_eq!(stats.hits(), [1, 2, 1, 1]); // Stage1: 1, Stage2: 2, Stage3: 1, Stage4: 1
+        assert_eq!(stats.ambiguous(), [0, 0, 0, 0]);
     }
 }

@@ -124,10 +124,10 @@ pub(crate) struct ReceiptRecord {
     product_name: String,
     original_ticket_no: String,
     /// 空字符串表示未生成（日期或单据号为空）。
-    pub match_doc_no: String,
+    match_doc_no: String,
     /// 仅用于备注生成，不作为输出字段。
     sale_category: String,
-    pub remark: String,
+    remark: String,
 }
 
 pub struct ReceiptsJob;

@@ -235,8 +235,10 @@ fn position(ledger: &Ledger, field: &str) -> usize {
 fn cell_value(field: &str, cell: &RawCell) -> Value {
     let original = || Value::Text(cell.to_string());
     match field {
-        "创建时间" | "交易完成时间" | "提交时间" => jobs::cell_datetime_or_text(cell),
-        "核销日期" => match jobs::cell_datetime_or_text(cell) {
+        "创建时间" | "交易完成时间" | "提交时间" => {
+            jobs::cell_datetime_or_text(cell).unwrap_or_else(|_| original())
+        }
+        "核销日期" => match jobs::cell_datetime_or_text(cell).unwrap_or_else(|_| original()) {
             Value::DateTime(datetime) => Value::Date(datetime.date()),
             other => other,
         },
@@ -327,7 +329,7 @@ fn brand_category(name: &str, code_category: &str) -> Option<String> {
     } else {
         MODEL_BRANDS
             .iter()
-            .find(|(model, _)| *model == name)
+            .find(|(model, _)| model.eq_ignore_ascii_case(name))
             .map(|(_, brand)| *brand)
     };
     Some(match brand {
@@ -394,7 +396,7 @@ impl InvoiceIndex {
         let records = invoice::load_records(input_dir).map_err(|e| e.to_string())?;
         let mut by_number = HashMap::new();
         for record in &records {
-            let number = record.invoice_no.trim();
+            let number = record.invoice_no().trim();
             if number.is_empty() {
                 continue;
             }
@@ -1190,6 +1192,9 @@ mod tests {
             ("85A6Q", "A01-电视机", "海信电视机"),
             ("KFR-50GW/CX2S", "A04-空调", "美的空调"),
             ("VL5R-PRO", "A01-电视机", "海信电视机"),
+            // 完整型号忽略大小写（§6.2.3 第 3 项）。
+            ("65a6q", "A01-电视机", "海信电视机"),
+            ("vl5r-pro", "A01-电视机", "海信电视机"),
             ("65A6Q-PRO", "A01-电视机", "电视机"),
             // 品牌出现在编码品类中。
             ("XQB100", "A03-小天鹅洗衣机", "美的洗衣机"),

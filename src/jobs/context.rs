@@ -7,9 +7,9 @@ use crate::model::{ProcessError, Table};
 
 /// 命中分类互斥；不同阶段的歧义可重复计数。
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MatchStats {
-    pub hits: [usize; 4],
-    pub ambiguous: [usize; 4],
+pub(crate) struct MatchStats {
+    hits: [usize; 4],
+    ambiguous: [usize; 4],
 }
 
 impl MatchStats {
@@ -23,6 +23,33 @@ impl MatchStats {
     pub(crate) const AMB_INVOICE_NO: usize = 1;
     pub(crate) const AMB_RECEIPTS: usize = 2;
     pub(crate) const AMB_UPLOAD_STATUS: usize = 3;
+
+    pub(crate) fn record_hit(&mut self, kind: usize) {
+        self.hits[kind] += 1;
+    }
+
+    pub(crate) fn ambiguous_counter(&mut self, kind: usize) -> &mut usize {
+        &mut self.ambiguous[kind]
+    }
+
+    pub(crate) fn total_hits(&self) -> usize {
+        self.hits.iter().sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hits(&self) -> [usize; 4] {
+        self.hits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ambiguous(&self) -> [usize; 4] {
+        self.ambiguous
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ambiguous_count(&self, kind: usize) -> usize {
+        self.ambiguous[kind]
+    }
 }
 
 #[derive(Default, Debug)]
@@ -70,8 +97,8 @@ impl PipelineContext {
         self.authority = Some(Rc::new(unionpay::authority_references(records)));
     }
 
-    /// 按`匹配单据号`汇总发票明细全部非空`数电发票号码`（未去重）；歧义判定见`coupons::to_row`
-    /// 中复用的`resolve`（与 10.6.2 节"命中权威值需唯一"同一原则，不得任选）。
+    /// 按`匹配单据号`通过 `BlueInvoiceCandidates`（第 10.10 节）汇总蓝票数电发票号码索引；
+    /// 歧义判定在 `SalesCouponReconciler::reconcile_record` 中复用 `resolve`（不得任选）。
     pub(crate) fn invoice_index(
         &mut self,
         input_dir: &Path,
@@ -108,16 +135,16 @@ impl PipelineContext {
         self.receipts = Some(Rc::new(receipts::remark_index(records)));
     }
 
-    pub fn record_stats(&mut self, stats: MatchStats) {
+    pub(crate) fn record_stats(&mut self, stats: MatchStats) {
         self.stats = Some(stats);
     }
 
     #[cfg(test)]
-    pub fn stats(&self) -> Option<MatchStats> {
+    pub(crate) fn stats(&self) -> Option<MatchStats> {
         self.stats
     }
 
-    pub fn print_stats(&self) {
+    pub(crate) fn print_stats(&self) {
         if let Some(stats) = self.stats {
             println!(
                 "匹配统计：收款单备注 {}，上传参考号 {}，上传发票号 {}，未上传 {}；合计 {}。",
@@ -125,7 +152,7 @@ impl PipelineContext {
                 stats.hits[MatchStats::HIT_REFERENCE],
                 stats.hits[MatchStats::HIT_INVOICE],
                 stats.hits[MatchStats::NOT_UPLOADED],
-                stats.hits.iter().sum::<usize>()
+                stats.total_hits()
             );
             println!(
                 "歧义记录：参考号提取 {}，发票号码 {}，收款单备注 {}，上传状态 {}（不同阶段可重复计数）。",

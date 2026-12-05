@@ -1,24 +1,24 @@
 use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder};
 
 /// Shared styling formats for Excel generation
-pub struct StylePool {
-    pub title: Format,
-    pub subtitle: Format,
-    pub section_header: Format,
-    pub col_header: Format,
-    pub col_header_center: Format,
-    pub tip_row: Format,
+pub(crate) struct StylePool {
+    pub(crate) title: Format,
+    pub(crate) subtitle: Format,
+    pub(crate) section_header: Format,
+    pub(crate) col_header: Format,
+    pub(crate) col_header_center: Format,
+    pub(crate) tip_row: Format,
 
-    pub text_left: Format,
-    pub text_center: Format,
-    pub text_right: Format,
+    pub(crate) text_left: Format,
+    pub(crate) text_center: Format,
+    pub(crate) text_right: Format,
 
-    pub int_count: Format,
-    pub money: Format,
-    pub percent: Format,
+    pub(crate) int_count: Format,
+    pub(crate) money: Format,
+    pub(crate) percent: Format,
 
-    pub date: Format,
-    pub datetime: Format,
+    pub(crate) date: Format,
+    pub(crate) datetime: Format,
 }
 
 impl Default for StylePool {

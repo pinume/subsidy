@@ -41,7 +41,7 @@ pub fn normalize_invoice_brand(brand: &str) -> String {
         "iqoo" => "iqoo".to_string(),
         "huawei" => "华为".to_string(),
         "oppo" => "OPPO".to_string(),
-        "美的（小电）" | "美的（微清）" | "colmo厨热jx水系统" => {
+        "美的（小电）" | "美的（微清）" | "colmo" | "colmo厨热jx水系统" => {
             "美的".to_string()
         }
         _ => normalize_sales_brand(brand),
@@ -87,6 +87,7 @@ mod tests {
         assert_eq!(normalize_invoice_brand("HUAWEI"), "华为");
         assert_eq!(normalize_invoice_brand("oppo"), "OPPO");
         assert_eq!(normalize_invoice_brand("美的（小电）"), "美的");
+        assert_eq!(normalize_invoice_brand("colmo"), "美的");
         assert_eq!(normalize_invoice_brand("colmo厨热jx水系统"), "美的");
         // Fallback to sales brand normalization:
         assert_eq!(normalize_invoice_brand("卡萨帝"), "海尔");

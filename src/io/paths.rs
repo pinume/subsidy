@@ -1,4 +1,5 @@
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 
 use crate::model::ProcessError;
 
@@ -59,26 +60,35 @@ pub fn resolve_input_dir(raw: &str) -> Result<PathBuf, ProcessError> {
     Ok(absolute)
 }
 
-const EXCEL_EXTENSIONS: [&str; 2] = ["xlsx", "xls"];
-
 pub(crate) fn excel_stem(name: &str) -> Option<&str> {
     let (stem, extension) = name.rsplit_once('.')?;
-    EXCEL_EXTENSIONS.contains(&extension).then_some(stem)
+    (extension.eq_ignore_ascii_case("xlsx") || extension.eq_ignore_ascii_case("xls"))
+        .then_some(stem)
+}
+
+fn is_xlsx_name(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("xlsx"))
 }
 
 pub(crate) fn find_excel_file(dir: &Path, stem: &str) -> Result<PathBuf, ProcessError> {
-    EXCEL_EXTENSIONS
-        .map(|ext| dir.join(format!("{stem}.{ext}")))
+    list_excel_files(dir)?
         .into_iter()
-        .find(|path| path.is_file())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(excel_stem)
+                == Some(stem)
+        })
         .ok_or_else(|| ProcessError::NoInput {
             pattern: format!("{stem}.xlsx 或 {stem}.xls"),
         })
 }
 
-/// 列出输入目录直接包含的 Excel 文件，排除临时文件，同名时优先取 .xlsx。
+/// 列出输入目录直接包含的 Excel 文件，排除临时文件，同名时优先取 .xlsx（不区分扩展名大小写）。
 pub(crate) fn list_excel_files(dir: &Path) -> Result<Vec<PathBuf>, ProcessError> {
-    let mut files = Vec::new();
+    let mut entries = Vec::new();
+    let mut xlsx_stems = HashSet::new();
     for entry in std::fs::read_dir(dir)? {
         #[cfg(test)]
         super::publisher::fault("directory-entry")?;
@@ -86,28 +96,52 @@ pub(crate) fn list_excel_files(dir: &Path) -> Result<Vec<PathBuf>, ProcessError>
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with("~$") || excel_stem(name).is_none() || !path.is_file() {
+        if name.starts_with("~$") || !path.is_file() {
             continue;
         }
-        if name.ends_with(".xls") && path.with_extension("xlsx").is_file() {
+        let Some(stem) = excel_stem(name) else {
             continue;
+        };
+        let is_xlsx = is_xlsx_name(name);
+        if is_xlsx {
+            xlsx_stems.insert(stem.to_string());
         }
-        files.push(path);
+        entries.push((stem.to_string(), is_xlsx, name.to_string(), path));
     }
-    Ok(files)
+    entries.sort_by(|a, b| a.2.cmp(&b.2));
+    Ok(entries
+        .into_iter()
+        .filter(|(stem, is_xlsx, _, _)| *is_xlsx || !xlsx_stems.contains(stem))
+        .map(|(_, _, _, path)| path)
+        .collect())
 }
 
-/// 在创建输出目录前比较真实路径，避免覆盖源数据（包括符号链接）。
-pub fn validate_output_dir(input_dir: &Path) -> Result<(), ProcessError> {
-    let input = std::fs::canonicalize(input_dir)?;
-    let parent = input_dir
+/// 计算源目录的父目录：相对路径补齐工作目录，末尾为 `.` 或 `..` 时按真实目录归约，
+/// 避免 `Path::parent()` 词法弹出导致输出目录落回源目录或单段路径无法 `canonicalize("")`。
+pub(crate) fn sibling_output_dir(input_dir: &Path, folder: &str) -> Result<PathBuf, ProcessError> {
+    let absolute = if input_dir.is_absolute() {
+        input_dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(input_dir)
+    };
+    let normalized = match absolute.components().next_back() {
+        Some(Component::CurDir | Component::ParentDir) => std::fs::canonicalize(&absolute)?,
+        _ => absolute,
+    };
+    let parent = normalized
         .parent()
         .ok_or_else(|| ProcessError::InvalidPath {
             path: input_dir.to_path_buf(),
             reason: "无法确定父目录".to_string(),
         })?;
-    let cleaned = parent.join(DETAIL_DIR);
-    let reports = parent.join(REPORT_DIR);
+    Ok(parent.join(folder))
+}
+
+/// 在创建输出目录前比较真实路径，避免覆盖源数据（包括符号链接）。
+pub fn validate_output_dir(input_dir: &Path) -> Result<(), ProcessError> {
+    let input = std::fs::canonicalize(input_dir)?;
+    let cleaned = sibling_output_dir(input_dir, DETAIL_DIR)?;
+    let reports = sibling_output_dir(input_dir, REPORT_DIR)?;
     let real_cleaned = resolve_output_dir(&cleaned)?;
     let real_reports = resolve_output_dir(&reports)?;
     for (output, real_output) in [(&cleaned, &real_cleaned), (&reports, &real_reports)] {
@@ -151,13 +185,7 @@ fn resolve_output_dir(output: &Path) -> Result<PathBuf, ProcessError> {
 
 /// 计算并确保`输入目录`的父目录下的`输出目录`（`国补明细/`）存在。
 pub fn ensure_output_dir(input_dir: &Path) -> Result<PathBuf, ProcessError> {
-    let parent = input_dir
-        .parent()
-        .ok_or_else(|| ProcessError::InvalidPath {
-            path: input_dir.to_path_buf(),
-            reason: "无法确定父目录".to_string(),
-        })?;
-    let output_dir = parent.join(DETAIL_DIR);
+    let output_dir = sibling_output_dir(input_dir, DETAIL_DIR)?;
     validate_output_dir(input_dir)?;
     std::fs::create_dir_all(&output_dir)?;
     Ok(output_dir)
@@ -239,6 +267,9 @@ mod tests {
         std::fs::write(dir.join("发票_20260914.xls"), b"x").unwrap();
         std::fs::write(dir.join("发票_20260915.xls"), b"x").unwrap();
         std::fs::write(dir.join("~$发票_20260915.xls"), b"x").unwrap();
+        std::fs::write(dir.join("收款单统计.XLS"), b"x").unwrap();
+        std::fs::write(dir.join("发票_20260916.XLSX"), b"x").unwrap();
+        std::fs::write(dir.join("发票_20260916.xls"), b"x").unwrap();
 
         let mut files: Vec<String> = list_excel_files(&dir)
             .unwrap()
@@ -247,7 +278,15 @@ mod tests {
             .collect();
         files.sort();
 
-        assert_eq!(files, ["发票_20260914.xlsx", "发票_20260915.xls"]);
+        assert_eq!(
+            files,
+            [
+                "发票_20260914.xlsx",
+                "发票_20260915.xls",
+                "发票_20260916.XLSX",
+                "收款单统计.XLS",
+            ]
+        );
         assert_eq!(
             find_excel_file(&dir, "发票_20260914").unwrap(),
             dir.join("发票_20260914.xlsx")
@@ -256,7 +295,31 @@ mod tests {
             find_excel_file(&dir, "发票_20260915").unwrap(),
             dir.join("发票_20260915.xls")
         );
+        assert_eq!(
+            find_excel_file(&dir, "发票_20260916").unwrap(),
+            dir.join("发票_20260916.XLSX")
+        );
+        assert_eq!(
+            find_excel_file(&dir, "收款单统计").unwrap(),
+            dir.join("收款单统计.XLS")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolves_parent_dir_when_input_ends_with_dotdot() {
+        let base = scratch_dir("dotdot-base");
+        let raw = base.join("raw");
+        let sub = raw.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let dotdot = sub.join("..");
+
+        assert!(resolve_input_dir(dotdot.to_str().unwrap()).is_ok());
+        assert_eq!(
+            ensure_output_dir(&dotdot).unwrap(),
+            std::fs::canonicalize(&base).unwrap().join(DETAIL_DIR)
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

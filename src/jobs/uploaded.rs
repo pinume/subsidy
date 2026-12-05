@@ -169,7 +169,7 @@ pub(crate) struct TailField {
     name: &'static str,
     ty: ColumnType,
     /// 已确认的候选源字段名；第一项为该数据组的标准名称，用于测试生成标准表头。
-    pub synonyms: &'static [&'static str],
+    pub(crate) synonyms: &'static [&'static str],
     /// 是否为必需字段；`false`表示已知有工作表变体缺少该字段（如“电脑”工作表无
     /// `airConditionerKitInfo`），缺失时留空而非终止处理。
     required: bool,
@@ -428,8 +428,10 @@ fn read_typed_cell(
     row: u32,
 ) -> Result<Value, ProcessError> {
     Ok(match ty {
-        ColumnType::Date => cell_date_or_text(cell),
-        ColumnType::DateTime => cell_datetime_or_text(cell),
+        ColumnType::Date => cell_date_or_text(cell)
+            .map_err(|detail| data_error(file, sheet_name, row, field, cell.to_string(), detail))?,
+        ColumnType::DateTime => cell_datetime_or_text(cell)
+            .map_err(|detail| data_error(file, sheet_name, row, field, cell.to_string(), detail))?,
         ColumnType::Decimal(_) => cell_amount(cell)
             .map(amount_value)
             .map_err(|detail| data_error(file, sheet_name, row, field, cell.to_string(), detail))?,
@@ -684,9 +686,27 @@ pub(crate) fn appliance_references_by_order(
                 let (order, reference) = (order?, reference?);
                 let (order, reference) = (order.text_or_empty().trim(), reference.text_or_empty());
                 if !order.is_empty() && !reference.trim().is_empty() {
-                    references
-                        .entry(order.to_string())
-                        .or_insert_with(|| reference.to_string());
+                    match references.entry(order.to_string()) {
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(reference.to_string());
+                        }
+                        std::collections::hash_map::Entry::Occupied(entry)
+                            if entry.get() != reference =>
+                        {
+                            return Err(data_error(
+                                &file_name,
+                                sheet_name,
+                                row,
+                                FRONT_HEADERS[VALUE_COL_REFERENCE],
+                                reference.to_string(),
+                                format!(
+                                    "同一订单号（{order}）存在多个不同的检索参考号（{} 与 {reference}）",
+                                    entry.get()
+                                ),
+                            ));
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => {}
+                    }
                 }
             }
         }
@@ -2016,6 +2036,28 @@ mod tests {
             );
             assert!(error.contains("59"), "{error}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn appliance_references_by_order_rejects_conflicting_references() {
+        let dir = unique_temp_path("uploaded-order-ref-conflict");
+        std::fs::create_dir(&dir).unwrap();
+        let headers = standard_headers(&APPLIANCE_TAIL);
+        let mut row1 = appliance_row("UUID-1", "89813015722APT1", "ORD-1");
+        row1[VALUE_COL_REFERENCE] = "11111111111N";
+        let mut row2 = appliance_row("UUID-2", "89813015722APT1", "ORD-1");
+        row2[VALUE_COL_REFERENCE] = "22222222222N";
+        write_workbook(
+            &dir.join("MER_89813015722APT1_20260914101809_yjhx.xlsx"),
+            "家电",
+            &headers,
+            &[row1, row2],
+        );
+
+        let error = appliance_references_by_order(&dir).unwrap_err();
+        assert!(matches!(error, ProcessError::Data { .. }), "{error}");
+        assert!(error.to_string().contains("ORD-1"), "{error}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

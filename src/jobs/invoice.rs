@@ -64,7 +64,7 @@ const OUTPUT_HEADERS: [&str; 10] = [
 pub(crate) struct InvoiceRecord {
     issue_time: Value,
     invoice_type: String,
-    pub invoice_no: String,
+    invoice_no: String,
     buyer_name: String,
     total_amount: Value,
     product_name: String,
@@ -72,7 +72,7 @@ pub(crate) struct InvoiceRecord {
     brand: String,
     remark: String,
     invoice_status: String,
-    pub match_doc_no: Value,
+    match_doc_no: Value,
 }
 
 /// 文件名须完整符合`发票_yyyymmdd`及支持的扩展名；返回 8 位数字部分。
@@ -190,11 +190,14 @@ fn unseparated_finance_category(name: &str) -> Option<&'static str> {
         | "荣耀"
         | "IQ00国产手机"
         | "OPPO数码"
-        | "Reno手机" => Some("数码"),
+        | "Reno手机"
+        | "学习机"
+        | "OPPO watch5 绿"
+        | "OPPO手机，OPPO Reno15，16+256"
+        | "OPPO  pad air5柔光版 12+256" => Some("数码"),
         "海尔空调" | "美的空调" | "卡萨帝空调" | "TCL空调" | "晶弘空调" | "奥克斯空调"
-        | "格力空调" | "海尔你空调" | "空调" | "统帅空调" | "美的中央空调" | "COLMO空调" => {
-            Some("空调")
-        }
+        | "格力空调" | "海尔你空调" | "空调" | "统帅空调" | "美的中央空调" | "COLMO空调"
+        | "空调美的" => Some("空调"),
         "海尔冰箱" | "美菱冰箱" | "卡萨帝冰箱" | "美的冰箱" | "海尔冷柜" | "西门子电冰箱"
         | "西门子冰箱" | "美菱电冰箱" | "美的冰柜" => Some("冰箱"),
         "海尔洗衣机" | "卡萨帝洗衣机" | "小天鹅洗衣机" | "美菱洗衣机" | "西门子洗衣机"
@@ -225,6 +228,7 @@ fn brand_from_unseparated_name(name: &str) -> String {
         "VIXO手机" | "手机vivo" => return "vivo".to_string(),
         "IQ手机" | "iQ手机" | "IQ00国产手机" => return "iqoo".to_string(),
         "Reno手机" => return "OPPO".to_string(),
+        "空调美的" => return "美的".to_string(),
         _ => {}
     }
     let lower_name = name.to_ascii_lowercase();
@@ -271,7 +275,8 @@ fn brand_from_unseparated_name(name: &str) -> String {
 
 fn invoice_finance_category(token: &str) -> Option<&'static str> {
     Some(match token {
-        "国产手机" | "合资手机" | "学习机" | "电话手表" | "手表" => "数码",
+        "国产手机" | "合资手机" | "学习机" | "电话手表" | "手表" | "平板电脑"
+        | "watch5 仙踪绿42" | "watch5 月光白" => "数码",
         "空调"
         | "家用挂机直流无氟变频1.5P35"
         | "家用柜机直流无氟变频3P72"
@@ -283,7 +288,7 @@ fn invoice_finance_category(token: &str) -> Option<&'static str> {
         | "家用挂机直流无氟变频1P26"
         | "家用挂机直流无氟变频3P"
         | "家用柜机直流无氟变频5P" => "空调",
-        "洗衣机" | "洗鞋一体机" => "洗衣机",
+        "洗衣机" | "洗鞋一体机" | "洗鞋机" => "洗衣机",
         "干衣机" => "洗衣机",
         "冰箱" | "冷柜" | "冰吧" | "冰柜" => "冰箱",
         "电热水器"
@@ -303,6 +308,7 @@ fn invoice_finance_category(token: &str) -> Option<&'static str> {
         | "嵌入式消毒柜"
         | "嵌入式蒸箱\\烤箱\\微波炉" => "厨卫",
         "彩电"
+        | "国产普通LED65寸"
         | "国产普通LED75寸"
         | "国产普通LED85寸"
         | "国产普通"
@@ -315,8 +321,11 @@ fn invoice_finance_category(token: &str) -> Option<&'static str> {
         | "国产激光4K80寸"
         | "国产激光LED100寸"
         | "国产激光LED86寸"
+        | "国产艺术电视LED65寸"
         | "国产艺术电视LED75寸"
         | "壁纸电视"
+        | "壁纸电视LED75寸"
+        | "壁纸电视LED100寸"
         | "国产壁纸电视LED85寸"
         | "艺术显示彩电" => "彩电",
         "投影仪" => "彩电",
@@ -339,6 +348,10 @@ fn invoice_finance_category(token: &str) -> Option<&'static str> {
 }
 
 impl InvoiceRecord {
+    pub(crate) fn invoice_no(&self) -> &str {
+        &self.invoice_no
+    }
+
     pub(crate) fn total_amount(&self) -> &Value {
         &self.total_amount
     }
@@ -1190,5 +1203,34 @@ mod tests {
         assert!(matches!(error, ProcessError::NoInput { .. }));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn maps_newly_confirmed_invoice_product_names() {
+        let cases = [
+            ("创维-国产艺术电视LED65寸-65Q6H", "彩电", "创维"),
+            ("创维-国产普通LED65寸-65G5K", "彩电", "创维"),
+            ("创维-壁纸电视LED75寸-75Q8H", "彩电", "创维"),
+            ("创维-壁纸电视LED100寸-100W8H", "彩电", "创维"),
+            ("小天鹅-洗鞋机-TXX30U20", "洗衣机", "美的"),
+            ("OPPO-平板电脑", "数码", "OPPO"),
+            ("OPPO-watch5 仙踪绿42", "数码", "OPPO"),
+            ("OPPO-watch5 月光白", "数码", "OPPO"),
+            ("OPPO watch5 绿", "数码", "OPPO"),
+            ("OPPO手机，OPPO Reno15，16+256", "数码", "OPPO"),
+            ("OPPO  pad air5柔光版 12+256", "数码", "OPPO"),
+            ("学习机", "数码", ""),
+            ("空调美的", "空调", "美的"),
+            ("colmo-空调-型号", "空调", "美的"),
+            ("OPPO Encoclip2耳机", "", "OPPO"),
+        ];
+        for (name, expected_cat, expected_brand) in cases {
+            let (cat, brand) = split_product_name(name);
+            assert_eq!(
+                (cat.as_str(), brand.as_str()),
+                (expected_cat, expected_brand),
+                "{name}"
+            );
+        }
     }
 }

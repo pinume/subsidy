@@ -33,15 +33,14 @@ impl MatchDocNo {
         }
         let date = *dates_found.iter().next().unwrap();
 
-        let raw_doc_nos: HashSet<&str> = doc_no_label_regex()
+        let stripped_doc_nos: HashSet<&str> = doc_no_label_regex()
             .captures_iter(&fixed)
-            .map(|caps| caps.get(1).unwrap().as_str())
+            .map(|caps| strip_receipt_prefix(caps.get(1).unwrap().as_str()))
             .collect();
-        if raw_doc_nos.len() != 1 {
+        if stripped_doc_nos.len() != 1 {
             return None;
         }
-        let raw_doc_no = *raw_doc_nos.iter().next().unwrap();
-        let stripped = strip_receipt_prefix(raw_doc_no);
+        let stripped = *stripped_doc_nos.iter().next().unwrap();
         let normalized = normalize_document_no(stripped)?;
         Some(Self(format!("{}{}", date.format("%y%m%d"), normalized)))
     }
@@ -62,7 +61,7 @@ fn apply_known_remark_fixes(remark: &str) -> String {
 fn date_label_regex() -> &'static Regex {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?:销售日期|购机日期)[：:、\s]*([0-9]{2,4})[-./年]([0-9]{1,2})[-./月]([0-9]{1,2})日?",
+            r"(?:销售日期|购机日期)[：:、\s]*([0-9]{4}|[0-9]{2})[-./年]([0-9]{1,2})[-./月]([0-9]{1,2})日?",
         )
         .unwrap()
     });
@@ -203,6 +202,18 @@ mod tests {
             MatchDocNo::from_remark("销售日期：2026-07-28 销售日期：2026-07-28 单据号：ZEXQ000062")
                 .as_deref(),
             Some("260728ZEXQ000062")
+        );
+        // 同一单据号分别带/不带“收款”前缀时视为同一单据号；3 位年份判定无效。
+        assert_eq!(
+            MatchDocNo::from_remark(
+                "销售日期：2026-07-28 单据号：收款ZEXQ000062 单据号：ZEXQ000062"
+            )
+            .as_deref(),
+            Some("260728ZEXQ000062")
+        );
+        assert_eq!(
+            MatchDocNo::from_remark("销售日期：202-07-28 单据号：ZEXQ000062"),
+            None
         );
     }
 }

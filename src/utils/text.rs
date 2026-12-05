@@ -1,13 +1,14 @@
-/// f64 能精确表示的最大整数（2^53）；超出后无法保证按原样还原标识字段。
+/// f64 连续精确整数范围上界（2^53）；达到或超出后无法保证按原样还原标识字段。
 const MAX_EXACT_INT_F64: f64 = 9_007_199_254_740_992.0;
 
 /// 把 Excel 误存为数值的标识字段（如订单号）还原为完整整数文本；
-/// 带小数或超出 f64 精度范围（无法保证无损还原）时返回`None`。
+/// 带小数或超出 f64 无损整数范围（`|value| >= 2^53`）时返回`None`。
 pub fn identifier_from_float(value: f64) -> Option<String> {
-    if !value.is_finite() || value.fract() != 0.0 || value.abs() > MAX_EXACT_INT_F64 {
+    if !value.is_finite() || value.fract() != 0.0 || value.abs() >= MAX_EXACT_INT_F64 {
         return None;
     }
-    Some(format!("{value:.0}"))
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    Some(format!("{normalized:.0}"))
 }
 
 /// 检查匹配片段前后字符：若紧邻数字或 ASCII 字母，则视为从更长的数字/字母串中截取，
@@ -43,7 +44,13 @@ mod tests {
 
     #[test]
     fn identifier_from_float_rejects_precision_loss() {
+        assert_eq!(identifier_from_float(MAX_EXACT_INT_F64), None);
         assert_eq!(identifier_from_float(MAX_EXACT_INT_F64 + 2.0), None);
+        assert_eq!(
+            identifier_from_float(MAX_EXACT_INT_F64 - 1.0),
+            Some("9007199254740991".to_string())
+        );
+        assert_eq!(identifier_from_float(-0.0), Some("0".to_string()));
     }
 
     #[test]

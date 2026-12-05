@@ -7,7 +7,7 @@ use super::styles::StylePool;
 
 /// 报表写出错误：统一承接 xlsx 写出错误与既有文本错误，可用 `?` 转回调用方的 `String`。
 #[derive(Debug)]
-pub struct ReportError(String);
+pub(crate) struct ReportError(String);
 
 impl From<XlsxError> for ReportError {
     fn from(error: XlsxError) -> Self {
@@ -33,14 +33,14 @@ impl From<ReportError> for String {
     }
 }
 
-pub fn write_date_cell(
+pub(crate) fn write_date_cell(
     ws: &mut Worksheet,
     row: u32,
     col: u16,
     cell: &Data,
     format: &Format,
 ) -> Result<(), ReportError> {
-    if matches!(cell, Data::Empty) {
+    if is_blank_cell(cell) {
         ws.write_string_with_format(row, col, "", format)?;
         return Ok(());
     }
@@ -70,12 +70,17 @@ pub fn write_date_cell(
     Ok(())
 }
 
+/// 判断单元格为空或仅包含空白字符。
+pub(crate) fn is_blank_cell(cell: &Data) -> bool {
+    matches!(cell, Data::Empty) || matches!(cell, Data::String(text) if text.trim().is_empty())
+}
+
 /// 与 `write_date_cell` 相同的日期有效性判断：原生日期或当前解析器可识别的文本。
 pub(crate) fn is_date_cell(cell: &Data) -> bool {
     cell.as_datetime().is_some() || ExcelDateTime::parse_from_str(&cell_to_string(cell)).is_ok()
 }
 
-pub fn write_decimal_cell(
+pub(crate) fn write_decimal_cell(
     ws: &mut Worksheet,
     row: u32,
     col: u16,
@@ -135,7 +140,7 @@ fn write_report_row(
 }
 
 /// 报表工作表构建器：统一封装工作表初始化、列宽配置、标题头、章节头及行流式写入
-pub struct ReportSheetBuilder<'a> {
+pub(crate) struct ReportSheetBuilder<'a> {
     pub ws: &'a mut Worksheet,
     pub styles: &'a StylePool,
     pub cur_row: u32,

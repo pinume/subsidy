@@ -17,6 +17,7 @@
 | `reporting/data.rs`、`reader.rs` | 标准明细读取、表头与类型映射、商户号及异常底色解析 |
 | `reporting/summary_data.rs` | 汇总指标、品类品牌聚合与排序、异常行索引 |
 | `reporting/summary_wb.rs`、`finance_wb.rs` | 分别生成汇总和财务统筹工作簿 |
+| `reporting/reconciler.rs`、`unique_index.rs` | 财务统筹对账匹配与业务键唯一性/冲突告警 |
 | `reporting/ledger.rs` | 读取原始数据并生成两份台账 |
 | `reporting/excel.rs`、`styles.rs` | 统一排版、类型写入与报表错误 |
 
@@ -29,7 +30,8 @@
 - 源表必需字段与同义列定位 → `required_columns` / `resolve_synonym_column` (`src/jobs/mod.rs`)
 - 多候选与歧义判定 → `MultiValueIndex` / `PriorityOutcome` (`src/jobs/multi_value_index.rs`)
 - 蓝票取号 (清洗 §10.10 及财务兜底) → `BlueInvoiceCandidates` (`src/jobs/invoice.rs`)
-- 上传状态匹配 (§10.12.2) → `UploadStatusIndex` (`src/jobs/uploaded.rs`)
+- 原始发票读取与商品前缀清洗（清洗与台账共用）→ `invoice::load_records` / `invoice::clean_product_name` (`src/jobs/invoice.rs`)
+- 上传状态匹配 (§10.12.2) 与家电订单号补参考号（台账 §6.2.4）→ `UploadStatusIndex` / `uploaded::appliance_references_by_order` (`src/jobs/uploaded.rs`)
 - 回款补贴匹配 → `RefundSubsidyIndex` (`src/jobs/refund.rs`)
 - 回款源表读取（文件选择、`汇总`排除、表头定位与去空白）→ `RefundJob::for_each_batch_sheet` / `BatchSheet` (`src/jobs/refund.rs`)，回款清洗与台账共用
 - 回款源字段同义词 → `RefundJob::source_synonyms` (`src/jobs/refund.rs`)，按输出字段名查询，家电台账复用

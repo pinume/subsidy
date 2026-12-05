@@ -3,17 +3,20 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
 use crate::io::{
-    paths::{REPORT_DIR, validate_output_dir},
+    paths::{REPORT_DIR, sibling_output_dir, validate_output_dir},
     publisher,
 };
 use crate::model::ProcessError;
 use crate::reporting::{data::CommonInputs, finance_wb, ledger::LedgerBatch, summary_wb};
 
 pub(super) fn run_all(input: &Path, cleaned: &Path) -> bool {
-    let output = input
-        .parent()
-        .expect("validated input has parent")
-        .join(REPORT_DIR);
+    let output = match sibling_output_dir(input, REPORT_DIR) {
+        Ok(dir) => dir,
+        Err(error) => {
+            println!("[报表] 无法确定报表输出目录：{error}");
+            return false;
+        }
+    };
     let common_inputs = OnceCell::new();
     let mut all_ok = true;
     for (stem, generator) in [
