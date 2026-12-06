@@ -1,18 +1,11 @@
 /// 产品标识值对象：封装规范化品牌与规范化财务大类。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProductIdentity {
     pub brand: String,
     pub category: String,
 }
 
 impl ProductIdentity {
-    pub fn new(brand: impl Into<String>, category: impl Into<String>) -> Self {
-        Self {
-            brand: brand.into(),
-            category: category.into(),
-        }
-    }
-
     /// 销售用券产品标识：执行第 10.11 节品牌和财务大类归并
     pub fn from_sales(brand: &str, category: &str) -> Self {
         Self {

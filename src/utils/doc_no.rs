@@ -6,7 +6,7 @@ use chrono::NaiveDate;
 use regex::Regex;
 
 /// 匹配单据号值对象，由 6 位日期前缀 `yymmdd` 与规范化的单据号组成。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchDocNo(String);
 
 impl MatchDocNo {
