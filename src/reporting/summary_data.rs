@@ -257,12 +257,23 @@ impl SummaryMetrics {
     }
 }
 
-pub(crate) const SUMMARY_STATUSES: [&str; 5] =
-    ["已回款", "审核通过未回款", "待审核", "审核失败", "未上传"];
+pub(crate) const SUMMARY_STATUSES: [&str; 2] = ["已上传", "未上传"];
+
+const UPLOADED_REMARKS: [&str; 4] = ["已回款", "审核通过未回款", "待审核", "审核失败"];
+
+fn summary_status_index(remark: &str) -> Option<usize> {
+    if UPLOADED_REMARKS.contains(&remark) {
+        Some(0)
+    } else if remark == "未上传" {
+        Some(1)
+    } else {
+        None
+    }
+}
 
 pub(crate) struct BrandSummary {
     brand: String,
-    totals: [(Decimal, i64); 5],
+    totals: [(Decimal, i64); 2],
 }
 
 impl BrandSummary {
@@ -271,8 +282,8 @@ impl BrandSummary {
     }
 
     /// 按 `SUMMARY_STATUSES` 顺序返回（金额，数量）。
-    pub fn statuses(&self) -> impl Iterator<Item = (Decimal, i64)> + '_ {
-        self.totals.iter().copied()
+    pub fn statuses(&self) -> [(Decimal, i64); 2] {
+        self.totals
     }
 }
 
@@ -289,10 +300,22 @@ impl CategorySummary {
     pub fn brands(&self) -> &[BrandSummary] {
         &self.brands
     }
+
+    /// 该财务大类下所有品牌按 `SUMMARY_STATUSES` 顺序汇总的（金额，数量）。
+    pub fn totals(&self) -> [(Decimal, i64); 2] {
+        let mut totals = [(Decimal::ZERO, 0i64); 2];
+        for brand in &self.brands {
+            for (slot, (amt, cnt)) in totals.iter_mut().zip(brand.totals) {
+                slot.0 += amt;
+                slot.1 += cnt;
+            }
+        }
+        totals
+    }
 }
 
-/// 品类品牌汇总：聚合、业务排序与五状态投影由同一 module 拥有。
-/// Excel 格式与大类合并由渲染负责。
+/// 品类品牌汇总：聚合、业务排序与已上传/未上传投影由同一 module 拥有。
+/// Excel 格式、万元换算与大类合并由渲染负责。
 pub(crate) struct CategoryBrandSummary {
     groups: Vec<CategorySummary>,
 }
@@ -306,7 +329,7 @@ impl CategoryBrandSummary {
         let qty_idx = h.require("数量", "销售用券情况统计.xlsx")?;
         let remark_idx = h.require("备注", "销售用券情况统计.xlsx")?;
 
-        let mut categories: BTreeMap<String, BTreeMap<String, [(Decimal, i64); 5]>> =
+        let mut categories: BTreeMap<String, BTreeMap<String, [(Decimal, i64); 2]>> =
             BTreeMap::new();
         for row in &sales[1..] {
             let remark = cell_to_string(&row[remark_idx]);
@@ -318,8 +341,8 @@ impl CategoryBrandSummary {
                 .or_default()
                 .entry(cell_to_string(&row[brand_idx]))
                 .or_default();
-            // 非展示状态仍保留实际品类品牌组合，但不计入五状态数值。
-            if let Some(status) = SUMMARY_STATUSES.iter().position(|value| *value == remark) {
+            // 非展示状态仍保留实际品类品牌组合，但不计入已上传/未上传数值。
+            if let Some(status) = summary_status_index(&remark) {
                 totals[status].0 += cell_to_decimal(&row[sub_idx]).unwrap_or(Decimal::ZERO);
                 totals[status].1 += cell_to_decimal(&row[qty_idx])
                     .and_then(|d| d.to_i64())
@@ -838,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn category_brand_summary_orders_actual_combinations_and_projects_five_statuses() {
+    fn category_brand_summary_orders_actual_combinations_and_aggregates_uploaded_and_totals() {
         let input = sales(&[
             &["Z", "B", "900", "1", "其他"],
             &["冰箱", "海尔", "10.25", "1", "已回款"],
@@ -877,33 +900,26 @@ mod tests {
             ]
         );
         let zero = (Decimal::ZERO, 0);
-        let brands = &summary.categories()[0].brands;
+        let fridge = &summary.categories()[0];
+        let brands = &fridge.brands;
+        assert_eq!(brands[0].totals, [(Decimal::from(5), 2), zero]);
+        assert_eq!(brands[1].totals, [(Decimal::from(8), 0), zero]);
+        assert_eq!(brands[2].totals, [(Decimal::from(6), 1), zero]);
+        assert_eq!(brands[3].totals, [(Decimal::from(3), 1), zero]);
+        assert_eq!(brands[4].totals, [zero, (Decimal::from(4), 1)]);
+        // 冰箱大类总计：已上传 = 5+8+6+3 = 22 (数量 2+0+1+1 = 4)，未上传 = 4 (数量 1)。
         assert_eq!(
-            brands[0].totals,
-            [zero, zero, (Decimal::from(5), 2), zero, zero]
+            fridge.totals(),
+            [(Decimal::from(22), 4), (Decimal::from(4), 1)]
         );
         assert_eq!(
-            brands[1].totals,
-            [(Decimal::from(8), 0), zero, zero, zero, zero]
+            summary.categories()[1].totals(),
+            [zero, (Decimal::from(8), 1)]
         );
-        assert_eq!(
-            brands[2].totals,
-            [zero, (Decimal::from(6), 1), zero, zero, zero]
-        );
-        assert_eq!(
-            brands[3].totals,
-            [zero, zero, zero, (Decimal::from(3), 1), zero]
-        );
-        assert_eq!(
-            brands[4].totals,
-            [zero, zero, zero, zero, (Decimal::from(4), 1)]
-        );
-        assert_eq!(
-            summary.categories()[1].brands[0].totals[4],
-            (Decimal::from(8), 1)
-        );
-        assert_eq!(summary.categories()[2].brands[0].totals, [zero; 5]);
-        assert_eq!(summary.categories()[3].brands[0].totals, [zero; 5]);
+        assert_eq!(summary.categories()[2].brands[0].totals, [zero; 2]);
+        assert_eq!(summary.categories()[2].totals(), [zero; 2]);
+        assert_eq!(summary.categories()[3].brands[0].totals, [zero; 2]);
+        assert_eq!(summary.categories()[3].totals(), [zero; 2]);
     }
 
     #[test]

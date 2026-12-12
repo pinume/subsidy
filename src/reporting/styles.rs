@@ -17,6 +17,10 @@ pub(crate) struct StylePool {
     pub(crate) money: Format,
     pub(crate) percent: Format,
 
+    pub(crate) subtotal_text_right: Format,
+    pub(crate) subtotal_int_count: Format,
+    pub(crate) subtotal_money: Format,
+
     pub(crate) date: Format,
     pub(crate) datetime: Format,
 }
@@ -92,6 +96,17 @@ impl Default for StylePool {
             .set_num_format("0.00%")
             .set_align(FormatAlign::Right);
 
+        let subtotal_bg = Color::RGB(0xD9EAF7);
+        let subtotal_text_right = text_right
+            .clone()
+            .set_bold()
+            .set_background_color(subtotal_bg);
+        let subtotal_int_count = int_count
+            .clone()
+            .set_bold()
+            .set_background_color(subtotal_bg);
+        let subtotal_money = money.clone().set_bold().set_background_color(subtotal_bg);
+
         let date = base
             .clone()
             .set_num_format("yyyy-mm-dd")
@@ -115,6 +130,9 @@ impl Default for StylePool {
             int_count,
             money,
             percent,
+            subtotal_text_right,
+            subtotal_int_count,
+            subtotal_money,
             date,
             datetime,
         }

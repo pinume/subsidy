@@ -151,7 +151,50 @@ fn real_dataset_invariants() {
 
     let r_cat = wb1.worksheet_range("品类品牌汇总").unwrap();
     assert!(r_cat.height() > 5);
-    assert_eq!(r_cat.width(), 12);
+    assert_eq!(r_cat.width(), 6);
+    assert_eq!(
+        r_cat.get_value((3, 2)),
+        Some(&Data::String("已上传".into()))
+    );
+    assert_eq!(
+        r_cat.get_value((3, 4)),
+        Some(&Data::String("未上传".into()))
+    );
+    assert_eq!(
+        r_cat.get_value((4, 2)),
+        Some(&Data::String("金额（万元）".into()))
+    );
+    assert_eq!(
+        r_cat.get_value((4, 4)),
+        Some(&Data::String("金额（万元）".into()))
+    );
+    // 每个财务大类下均有总计行，且金额与数量等于该大类各品牌之和。
+    let cat_num = |cell: &Data| match cell {
+        Data::String(text) if text == "-" => 0.0,
+        other => other.as_f64().unwrap(),
+    };
+    let mut block_sums = [(0.0f64, 0.0f64); 2];
+    let mut block_brands = 0usize;
+    for row in r_cat.rows().skip(5) {
+        if row[1] == Data::String("总计".into()) {
+            assert!(block_brands > 0);
+            for (idx, (expected_amt, expected_cnt)) in block_sums.into_iter().enumerate() {
+                let col = 2 + idx * 2;
+                assert!((cat_num(&row[col]) - expected_amt).abs() < 0.0001);
+                assert_eq!(cat_num(&row[col + 1]), expected_cnt);
+            }
+            block_sums = [(0.0, 0.0); 2];
+            block_brands = 0;
+        } else {
+            block_brands += 1;
+            for (idx, slot) in block_sums.iter_mut().enumerate() {
+                let col = 2 + idx * 2;
+                slot.0 += cat_num(&row[col]);
+                slot.1 += cat_num(&row[col + 1]);
+            }
+        }
+    }
+    assert_eq!(block_brands, 0, "品类品牌汇总末尾缺少总计行");
 
     // 异常发票明细：按匹配单据号（第8列）升序，空值置后。
     let r_inv_anom = wb1.worksheet_range("异常发票明细").unwrap();
@@ -184,7 +227,7 @@ fn real_dataset_invariants() {
             .get_value((5, base + 2))
             .and_then(DataType::as_f64)
             .unwrap();
-        assert!((unpaid - (used - paid)).abs() < 0.01);
+        assert!((unpaid - (used - paid)).abs() < 0.0001);
     }
 
     // 审核失败明细的笔数与汇总一致；家电电脑区块按商品名称排序、空值置后。
