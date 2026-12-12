@@ -42,6 +42,7 @@ pub(crate) struct StylePool {
     pub(crate) money: Format,
     pub(crate) percent: Format,
 
+    pub(crate) subtotal_text_center: Format,
     pub(crate) subtotal_text_right: Format,
     pub(crate) subtotal_int_count: Format,
     pub(crate) subtotal_money: Format,
@@ -125,6 +126,10 @@ impl Default for StylePool {
             .set_align(FormatAlign::Right);
 
         let subtotal_bg = Color::RGB(0xD9EAF7);
+        let subtotal_text_center = text_center
+            .clone()
+            .set_bold()
+            .set_background_color(subtotal_bg);
         let subtotal_text_right = text_right
             .clone()
             .set_bold()
@@ -169,6 +174,7 @@ impl Default for StylePool {
             int_count,
             money,
             percent,
+            subtotal_text_center,
             subtotal_text_right,
             subtotal_int_count,
             subtotal_money,

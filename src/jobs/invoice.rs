@@ -194,7 +194,8 @@ fn unseparated_finance_category(name: &str) -> Option<&'static str> {
         | "学习机"
         | "OPPO watch5 绿"
         | "OPPO手机，OPPO Reno15，16+256"
-        | "OPPO  pad air5柔光版 12+256" => Some("数码"),
+        | "OPPO  pad air5柔光版 12+256"
+        | "OPPO Encoclip2耳机" => Some("数码"),
         "海尔空调" | "美的空调" | "卡萨帝空调" | "TCL空调" | "晶弘空调" | "奥克斯空调"
         | "格力空调" | "海尔你空调" | "空调" | "统帅空调" | "美的中央空调" | "COLMO空调"
         | "空调美的" => Some("空调"),
@@ -1222,7 +1223,7 @@ mod tests {
             ("学习机", "数码", ""),
             ("空调美的", "空调", "美的"),
             ("colmo-空调-型号", "空调", "美的"),
-            ("OPPO Encoclip2耳机", "", "OPPO"),
+            ("OPPO Encoclip2耳机", "数码", "OPPO"),
         ];
         for (name, expected_cat, expected_brand) in cases {
             let (cat, brand) = split_product_name(name);

@@ -151,39 +151,40 @@ fn real_dataset_invariants() {
 
     let r_cat = wb1.worksheet_range("品类品牌汇总").unwrap();
     assert!(r_cat.height() > 5);
-    assert_eq!(r_cat.width(), 6);
-    assert_eq!(
-        r_cat.get_value((3, 2)),
-        Some(&Data::String("已上传".into()))
-    );
-    assert_eq!(
-        r_cat.get_value((3, 4)),
-        Some(&Data::String("未上传".into()))
-    );
-    assert_eq!(
-        r_cat.get_value((4, 2)),
-        Some(&Data::String("金额（万元）".into()))
-    );
-    assert_eq!(
-        r_cat.get_value((4, 4)),
-        Some(&Data::String("金额（万元）".into()))
-    );
-    // 每个财务大类下均有总计行，且金额与数量等于该大类各品牌之和。
+    assert_eq!(r_cat.width(), 12);
+    for (col, label, unit) in [
+        (2, "国补发生额", "金额（万元）"),
+        (4, "已上传", "金额（万元）"),
+        (6, "未上传", "金额（万元）"),
+        (8, "今日上传", "金额（元）"),
+        (10, "本月单月累计上传", "金额（元）"),
+    ] {
+        assert_eq!(r_cat.get_value((3, col)), Some(&Data::String(label.into())));
+        assert_eq!(r_cat.get_value((4, col)), Some(&Data::String(unit.into())));
+    }
+    // 每行满足 国补发生额 = 已上传 + 未上传；非数码大类的总计行等于该大类各品牌 5 组之和；数码大类合并 A:B 为单行总计。
     let cat_num = |cell: &Data| match cell {
         Data::String(text) if text == "-" => 0.0,
         other => other.as_f64().unwrap(),
     };
-    let mut block_sums = [(0.0f64, 0.0f64); 2];
+    let mut block_sums = [(0.0f64, 0.0f64); 5];
     let mut block_brands = 0usize;
+    let mut digital_rows = 0usize;
     for row in r_cat.rows().skip(5) {
-        if row[1] == Data::String("总计".into()) {
+        assert!((cat_num(&row[2]) - (cat_num(&row[4]) + cat_num(&row[6]))).abs() < 0.0001);
+        assert_eq!(cat_num(&row[3]), cat_num(&row[5]) + cat_num(&row[7]));
+        if row[0] == Data::String("数码".into()) && row[1].is_empty() {
+            assert_eq!(block_brands, 0, "数码单行合并前存在未闭合的大类块");
+            digital_rows += 1;
+        } else if row[1] == Data::String("总计".into()) {
             assert!(block_brands > 0);
             for (idx, (expected_amt, expected_cnt)) in block_sums.into_iter().enumerate() {
                 let col = 2 + idx * 2;
-                assert!((cat_num(&row[col]) - expected_amt).abs() < 0.0001);
+                let tol = if idx < 3 { 0.0001 } else { 0.01 };
+                assert!((cat_num(&row[col]) - expected_amt).abs() < tol);
                 assert_eq!(cat_num(&row[col + 1]), expected_cnt);
             }
-            block_sums = [(0.0, 0.0); 2];
+            block_sums = [(0.0, 0.0); 5];
             block_brands = 0;
         } else {
             block_brands += 1;
@@ -195,6 +196,7 @@ fn real_dataset_invariants() {
         }
     }
     assert_eq!(block_brands, 0, "品类品牌汇总末尾缺少总计行");
+    assert_eq!(digital_rows, 1, "品类品牌汇总应仅包含一行合并后的数码汇总");
 
     // 异常发票明细：按匹配单据号（第8列）升序，空值置后。
     let r_inv_anom = wb1.worksheet_range("异常发票明细").unwrap();
