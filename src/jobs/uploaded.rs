@@ -5,7 +5,7 @@ use std::rc::Rc;
 use rust_decimal::Decimal;
 
 use crate::io::paths::{excel_stem, list_excel_files};
-use crate::io::xlsx_reader::{RawCell, SheetGrid, open_sheets};
+use crate::io::xlsx_reader::{RawCell, SheetGrid, for_each_sheet};
 use crate::model::{Column, ColumnType, DecimalScale, ProcessError, Row, Table, Value};
 
 use super::refund::{REFUND_APPLIANCE, REFUND_DIGITAL, RefundSubsidyIndex};
@@ -396,7 +396,7 @@ fn resolve_columns(sheet: &SheetGrid, config: &UploadedConfig) -> Result<Resolve
             "图片1" => Some(*first_image),
             "是否属于 AI 产品" if autonomous => None,
             _ => Some(
-                resolve_synonym_column(&header, &[field], 0)?
+                resolve_synonym_column(&header, &[field])?
                     .ok_or_else(|| format!("缺少必需字段：{field}"))?,
             ),
         };
@@ -406,7 +406,7 @@ fn resolve_columns(sheet: &SheetGrid, config: &UploadedConfig) -> Result<Resolve
         let resolved = if field.name == "图片1" {
             Some(*second_image)
         } else {
-            resolve_synonym_column(&header, field.synonyms, 0)?
+            resolve_synonym_column(&header, field.synonyms)?
         };
         if resolved.is_none() && field.required && !autonomous {
             return Err(format!("缺少必需字段：{}", field.name));
@@ -660,56 +660,63 @@ pub(crate) fn appliance_references_by_order(
     let mut references = HashMap::new();
     for path in &files {
         let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
-        for sheet in &open_sheets(path)? {
-            let sheet_name = sheet.name();
-            let columns =
-                resolve_columns(sheet, config).map_err(|detail| ProcessError::Structure {
-                    file: file_name.clone(),
-                    sheet: sheet_name.to_string(),
-                    detail,
-                })?;
-            for row in 3..=sheet.last_value_row().unwrap_or(2) {
-                let [order, reference] = [VALUE_COL_ORDER_NO, VALUE_COL_REFERENCE].map(|index| {
-                    let Some(col) = columns.front_columns[index] else {
-                        return Ok(Value::Empty);
-                    };
-                    let cell = sheet.cell(row, col);
-                    read_typed_cell(
-                        &cell,
-                        ColumnType::Text,
-                        FRONT_HEADERS[index],
-                        &file_name,
-                        sheet_name,
-                        row,
-                    )
-                });
-                let (order, reference) = (order?, reference?);
-                let (order, reference) = (order.text_or_empty().trim(), reference.text_or_empty());
-                if !order.is_empty() && !reference.trim().is_empty() {
-                    match references.entry(order.to_string()) {
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(reference.to_string());
-                        }
-                        std::collections::hash_map::Entry::Occupied(entry)
-                            if entry.get() != reference =>
-                        {
-                            return Err(data_error(
+        for_each_sheet(
+            path,
+            |_| true,
+            |sheet| {
+                let sheet_name = sheet.name();
+                let columns =
+                    resolve_columns(&sheet, config).map_err(|detail| ProcessError::Structure {
+                        file: file_name.clone(),
+                        sheet: sheet_name.to_string(),
+                        detail,
+                    })?;
+                for row in 3..=sheet.last_value_row().unwrap_or(2) {
+                    let [order, reference] =
+                        [VALUE_COL_ORDER_NO, VALUE_COL_REFERENCE].map(|index| {
+                            let Some(col) = columns.front_columns[index] else {
+                                return Ok(Value::Empty);
+                            };
+                            let cell = sheet.cell(row, col);
+                            read_typed_cell(
+                                &cell,
+                                ColumnType::Text,
+                                FRONT_HEADERS[index],
                                 &file_name,
                                 sheet_name,
                                 row,
-                                FRONT_HEADERS[VALUE_COL_REFERENCE],
-                                reference.to_string(),
-                                format!(
-                                    "同一订单号（{order}）存在多个不同的检索参考号（{} 与 {reference}）",
-                                    entry.get()
-                                ),
-                            ));
+                            )
+                        });
+                    let (order, reference) = (order?, reference?);
+                    let (order, reference) =
+                        (order.text_or_empty().trim(), reference.text_or_empty());
+                    if !order.is_empty() && !reference.trim().is_empty() {
+                        match references.entry(order.to_string()) {
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                entry.insert(reference.to_string());
+                            }
+                            std::collections::hash_map::Entry::Occupied(entry)
+                                if entry.get() != reference =>
+                            {
+                                return Err(data_error(
+                                    &file_name,
+                                    sheet_name,
+                                    row,
+                                    FRONT_HEADERS[VALUE_COL_REFERENCE],
+                                    reference.to_string(),
+                                    format!(
+                                        "同一订单号（{order}）存在多个不同的检索参考号（{} 与 {reference}）",
+                                        entry.get()
+                                    ),
+                                ));
+                            }
+                            std::collections::hash_map::Entry::Occupied(_) => {}
                         }
-                        std::collections::hash_map::Entry::Occupied(_) => {}
                     }
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
     }
     Ok(references)
 }
@@ -743,58 +750,61 @@ fn run_uploaded(
 
     for path in &files {
         let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let sheets = open_sheets(path)?;
+        for_each_sheet(
+            path,
+            |_| true,
+            |sheet| {
+                let sheet_name = sheet.name().to_string();
 
-        for sheet in &sheets {
-            let sheet_name = sheet.name().to_string();
+                let columns =
+                    resolve_columns(&sheet, config).map_err(|detail| ProcessError::Structure {
+                        file: file_name.clone(),
+                        sheet: sheet_name.clone(),
+                        detail,
+                    })?;
 
-            let columns =
-                resolve_columns(sheet, config).map_err(|detail| ProcessError::Structure {
-                    file: file_name.clone(),
-                    sheet: sheet_name.clone(),
-                    detail,
-                })?;
+                let last_row = sheet.last_value_row().unwrap_or(2);
 
-            let last_row = sheet.last_value_row().unwrap_or(2);
-
-            for row in 3..=last_row {
-                let mut record_row =
-                    read_row(sheet, row, config, &columns, &file_name, &sheet_name)?;
-                // 数据区中间的整行空白不是记录。
-                if record_row.values.iter().all(|value| *value == Value::Empty) {
-                    continue;
-                }
-                if let Value::Text(status) = &record_row.values[VALUE_COL_STATUS] {
-                    record_row.values[VALUE_COL_STATUS] =
-                        Value::Text(normalize_status(status.clone()));
-                }
-
-                let subsidy = refund_subsidy.matched(
-                    record_row.values[VALUE_COL_ORDER_NO].text_or_empty(),
-                    record_row.values[VALUE_COL_REFERENCE].text_or_empty(),
-                );
-                if subsidy.is_some() {
-                    record_row.values[VALUE_COL_STATUS] = Value::Text("已回款".to_string());
-                }
-                // 普通未命中回款明细时，按“交易金额×15%”估算并封顶（第5.7节）；估算不改变
-                // 状态，只补充补贴金额，避免与真正命中回款明细的“已回款”混淆。
-                let subsidy = subsidy.or_else(|| {
-                    if record_row.values[VALUE_COL_STATUS].text_or_empty() == "审核终止" {
-                        None
-                    } else {
-                        estimate_subsidy(
-                            &record_row.values[VALUE_COL_TRANSACTION_AMOUNT],
-                            subsidy_cap,
-                        )
+                for row in 3..=last_row {
+                    let mut record_row =
+                        read_row(&sheet, row, config, &columns, &file_name, &sheet_name)?;
+                    // 数据区中间的整行空白不是记录。
+                    if record_row.values.iter().all(|value| *value == Value::Empty) {
+                        continue;
                     }
-                });
-                record_row
-                    .values
-                    .push(subsidy.map_or(Value::Empty, Value::Decimal));
+                    if let Value::Text(status) = &record_row.values[VALUE_COL_STATUS] {
+                        record_row.values[VALUE_COL_STATUS] =
+                            Value::Text(normalize_status(status.clone()));
+                    }
 
-                rows.push(record_row);
-            }
-        }
+                    let subsidy = refund_subsidy.matched(
+                        record_row.values[VALUE_COL_ORDER_NO].text_or_empty(),
+                        record_row.values[VALUE_COL_REFERENCE].text_or_empty(),
+                    );
+                    if subsidy.is_some() {
+                        record_row.values[VALUE_COL_STATUS] = Value::Text("已回款".to_string());
+                    }
+                    // 普通未命中回款明细时，按“交易金额×15%”估算并封顶（第5.7节）；估算不改变
+                    // 状态，只补充补贴金额，避免与真正命中回款明细的“已回款”混淆。
+                    let subsidy = subsidy.or_else(|| {
+                        if record_row.values[VALUE_COL_STATUS].text_or_empty() == "审核终止" {
+                            None
+                        } else {
+                            estimate_subsidy(
+                                &record_row.values[VALUE_COL_TRANSACTION_AMOUNT],
+                                subsidy_cap,
+                            )
+                        }
+                    });
+                    record_row
+                        .values
+                        .push(subsidy.map_or(Value::Empty, Value::Decimal));
+
+                    rows.push(record_row);
+                }
+                Ok(())
+            },
+        )?;
     }
 
     let (mut rows, terminal): (Vec<_>, Vec<_>) = rows

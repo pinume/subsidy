@@ -4,7 +4,7 @@ use std::path::Path;
 use rust_decimal::Decimal;
 
 use crate::io::paths::{excel_stem, list_excel_files};
-use crate::io::xlsx_reader::{SheetGrid, open_sheets};
+use crate::io::xlsx_reader::{SheetGrid, for_each_sheet};
 use crate::model::{Column, ColumnType, DecimalScale, Fill, ProcessError, Row, Table, Value};
 
 use super::{
@@ -212,45 +212,48 @@ pub(crate) fn load_records(input_dir: &Path) -> Result<Vec<UnionPayRecord>, Proc
 
     for path in &files {
         let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let sheets = open_sheets(path)?;
+        for_each_sheet(
+            path,
+            |_| true,
+            |sheet| {
+                let sheet_name = sheet.name().to_string();
 
-        for sheet in &sheets {
-            let sheet_name = sheet.name().to_string();
+                let columns =
+                    super::required_columns(&sheet.row_texts(2), HEADERS).map_err(|detail| {
+                        ProcessError::Structure {
+                            file: file_name.clone(),
+                            sheet: sheet_name.clone(),
+                            detail: format!("第2行表头：{detail}"),
+                        }
+                    })?;
 
-            let columns =
-                super::required_columns(&sheet.row_texts(2), HEADERS).map_err(|detail| {
-                    ProcessError::Structure {
+                let last_row = sheet.last_value_row().unwrap_or(0);
+                if last_row < 3 {
+                    return Err(ProcessError::Structure {
                         file: file_name.clone(),
-                        sheet: sheet_name.clone(),
-                        detail: format!("第2行表头：{detail}"),
-                    }
-                })?;
+                        sheet: sheet_name,
+                        detail: "缺少有效交易数据区域（第3行至倒数第2行）".to_string(),
+                    });
+                }
+                if !sheet
+                    .row_texts(last_row)
+                    .iter()
+                    .any(|value| value == D1_NOTICE)
+                {
+                    return Err(ProcessError::Structure {
+                        file: file_name.clone(),
+                        sheet: sheet_name,
+                        detail: "末行缺少规定的D1手续费提示".to_string(),
+                    });
+                }
 
-            let last_row = sheet.last_value_row().unwrap_or(0);
-            if last_row < 3 {
-                return Err(ProcessError::Structure {
-                    file: file_name,
-                    sheet: sheet_name,
-                    detail: "缺少有效交易数据区域（第3行至倒数第2行）".to_string(),
-                });
-            }
-            if !sheet
-                .row_texts(last_row)
-                .iter()
-                .any(|value| value == D1_NOTICE)
-            {
-                return Err(ProcessError::Structure {
-                    file: file_name,
-                    sheet: sheet_name,
-                    detail: "末行缺少规定的D1手续费提示".to_string(),
-                });
-            }
-
-            for row in 3..last_row {
-                let record = read_record(sheet, &columns, row, &file_name, &sheet_name)?;
-                records.push(record);
-            }
-        }
+                for row in 3..last_row {
+                    let record = read_record(&sheet, &columns, row, &file_name, &sheet_name)?;
+                    records.push(record);
+                }
+                Ok(())
+            },
+        )?;
     }
 
     Ok(records)

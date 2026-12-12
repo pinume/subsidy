@@ -1,5 +1,30 @@
 use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder};
 
+/// 按逻辑类型成组保存的普通/高亮单元格样式。
+pub(crate) struct CellFormats {
+    pub(crate) text_left: Format,
+    pub(crate) text_center: Format,
+    pub(crate) text_right: Format,
+    pub(crate) money: Format,
+    pub(crate) percent: Format,
+    pub(crate) date: Format,
+    pub(crate) datetime: Format,
+}
+
+impl CellFormats {
+    fn with_background(&self, bg: Color) -> Self {
+        Self {
+            text_left: self.text_left.clone().set_background_color(bg),
+            text_center: self.text_center.clone().set_background_color(bg),
+            text_right: self.text_right.clone().set_background_color(bg),
+            money: self.money.clone().set_background_color(bg),
+            percent: self.percent.clone().set_background_color(bg),
+            date: self.date.clone().set_background_color(bg),
+            datetime: self.datetime.clone().set_background_color(bg),
+        }
+    }
+}
+
 /// Shared styling formats for Excel generation
 pub(crate) struct StylePool {
     pub(crate) title: Format,
@@ -23,6 +48,9 @@ pub(crate) struct StylePool {
 
     pub(crate) date: Format,
     pub(crate) datetime: Format,
+
+    pub(crate) normal_cells: CellFormats,
+    pub(crate) highlight_cells: CellFormats,
 }
 
 impl Default for StylePool {
@@ -117,6 +145,17 @@ impl Default for StylePool {
             .set_num_format("yyyy-mm-dd hh:mm:ss")
             .set_align(FormatAlign::Center);
 
+        let normal_cells = CellFormats {
+            text_left: text_left.clone(),
+            text_center: text_center.clone(),
+            text_right: text_right.clone(),
+            money: money.clone(),
+            percent: percent.clone(),
+            date: date.clone(),
+            datetime: datetime.clone(),
+        };
+        let highlight_cells = normal_cells.with_background(Color::RGB(0xFFF2CC));
+
         Self {
             title,
             subtitle,
@@ -135,6 +174,8 @@ impl Default for StylePool {
             subtotal_money,
             date,
             datetime,
+            normal_cells,
+            highlight_cells,
         }
     }
 }

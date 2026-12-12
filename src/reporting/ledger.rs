@@ -175,7 +175,7 @@ fn read_rows(
     let mut rows: Vec<Vec<Value>> = Vec::new();
     source.for_each_batch_sheet(input_dir, |sheet| {
         let structure = |detail: String| sheet.structure_error(detail);
-        let find = |names: &[&str]| jobs::resolve_synonym_column(sheet.header(), names, 0);
+        let find = |names: &[&str]| jobs::resolve_synonym_column(sheet.header(), names);
         let mut columns = Vec::with_capacity(ledger.fields.len());
         for field in &ledger.fields {
             let names = (ledger.synonyms)(field).unwrap_or(std::slice::from_ref(field));
@@ -192,35 +192,46 @@ fn read_rows(
             if !sheet.merchant_matches(row, merchant_column, ledger.merchant) {
                 continue;
             }
-            let values = ledger
-                .fields
-                .iter()
-                .zip(&columns)
-                .map(|(field, column)| match (*field, column) {
+            let mut values = Vec::with_capacity(ledger.fields.len());
+            for (field, column) in ledger.fields.iter().zip(&columns) {
+                let value = match (*field, column) {
                     // 由发票补充，不读取源表同名列。
                     ("发票状态" | "品牌品类", _) => Value::Empty,
                     ("发票头/购买方名称", _) if !ledger.fill_invoice_details => {
                         Value::Empty
                     }
-                    (_, Some(col)) => cell_value(field, &sheet.cell(row, *col)),
+                    (_, Some(col)) => cell_value(
+                        field,
+                        &sheet.cell(row, *col),
+                        sheet.file(),
+                        sheet.name(),
+                        row,
+                    )?,
                     (_, None) => Value::Empty,
-                })
-                .collect();
+                };
+                values.push(value);
+            }
             rows.push(values);
         }
         Ok(())
     })?;
-    // §6.1：按拨付批次首次出现的顺序稳定分组，批次内保持源顺序；序号读取源表并随记录保留。
+    // §6.1：按拨付批次首次出现的顺序稳定分桶，批次内保持源顺序；序号读取源表并随记录保留。
     let batch = position(ledger, "拨付批次");
-    let mut first_seen = HashMap::new();
-    for row in &rows {
-        let next = first_seen.len();
-        first_seen
-            .entry(row[batch].text_or_empty().trim().to_string())
-            .or_insert(next);
+    let mut batch_index: HashMap<String, usize> = HashMap::new();
+    let mut buckets: Vec<Vec<Vec<Value>>> = Vec::new();
+    for row in rows {
+        let key = row[batch].text_or_empty().trim();
+        let idx = if let Some(&idx) = batch_index.get(key) {
+            idx
+        } else {
+            let idx = buckets.len();
+            batch_index.insert(key.to_string(), idx);
+            buckets.push(Vec::new());
+            idx
+        };
+        buckets[idx].push(row);
     }
-    rows.sort_by_key(|row| first_seen[row[batch].text_or_empty().trim()]);
-    Ok(rows)
+    Ok(buckets.into_iter().flatten().collect())
 }
 
 fn position(ledger: &Ledger, field: &str) -> usize {
@@ -231,53 +242,69 @@ fn position(ledger: &Ledger, field: &str) -> usize {
         .unwrap()
 }
 
-/// 无法按字段类型解析的值保留原文，不丢弃（如其他支付`-`、补贴限额文本）。
-fn cell_value(field: &str, cell: &RawCell) -> Value {
+/// 无法按字段类型解析的值保留原文，不丢弃（如其他支付`-`、补贴限额文本）；
+/// 文本/ID 列遇到精度丢失的浮点单元格时按数据异常终止，防止静默损坏单号与发票号。
+fn cell_value(
+    field: &str,
+    cell: &RawCell,
+    file: &str,
+    sheet_name: &str,
+    row: u32,
+) -> Result<Value, ProcessError> {
     let original = || Value::Text(cell.to_string());
     match field {
         "创建时间" | "交易完成时间" | "提交时间" => {
-            jobs::cell_datetime_or_text(cell).unwrap_or_else(|_| original())
+            Ok(jobs::cell_datetime_or_text(cell).unwrap_or_else(|_| original()))
         }
-        "核销日期" => match jobs::cell_datetime_or_text(cell).unwrap_or_else(|_| original()) {
-            Value::DateTime(datetime) => Value::Date(datetime.date()),
-            other => other,
-        },
+        "核销日期" => Ok(
+            match jobs::cell_datetime_or_text(cell).unwrap_or_else(|_| original()) {
+                Value::DateTime(datetime) => Value::Date(datetime.date()),
+                other => other,
+            },
+        ),
         "其他支付" | "销售金额" | "实收销售金额" | "补贴金额" | "发票金额" => {
-            jobs::cell_amount(cell).map_or_else(|_| original(), jobs::amount_value)
+            Ok(jobs::cell_amount(cell).map_or_else(|_| original(), jobs::amount_value))
         }
-        "补贴比例" | "补贴比例/补贴限额" => refund::cell_ratio(cell).map_or_else(
+        "补贴比例" | "补贴比例/补贴限额" => Ok(refund::cell_ratio(cell).map_or_else(
             |_| original(),
             |ratio| ratio.map_or(Value::Empty, Value::Ratio),
-        ),
-        _ => jobs::text_value(jobs::cell_text(cell).unwrap_or_else(|_| cell.to_string())),
+        )),
+        _ => match cell {
+            RawCell::Error(_) | RawCell::DateTime(_) => Ok(original()),
+            other => jobs::cell_text(other)
+                .map(jobs::text_value)
+                .map_err(|detail| {
+                    jobs::data_error(file, sheet_name, row, field, cell.to_string(), detail)
+                }),
+        },
     }
 }
 
-/// §6.2.3 台账识别的家电品牌写法（真实数据中出现的品牌）。
-const APPLIANCE_BRANDS: [&str; 23] = [
-    "海尔",
-    "卡萨帝",
-    "统帅",
-    "Leader",
-    "美的",
-    "小天鹅",
-    "COLMO",
-    "华凌",
-    "东芝",
-    "海信",
-    "Vidda",
-    "格力",
-    "TCL",
-    "创维",
-    "美菱",
-    "奥克斯",
-    "A.O.史密斯",
-    "西门子",
-    "博世",
-    "万家乐",
-    "方太",
-    "小鸭",
-    "科龙",
+/// §6.2.3 台账识别的家电品牌写法（原写法，预转小写），避免热循环重复分配。
+const APPLIANCE_BRANDS: [(&str, &str); 23] = [
+    ("海尔", "海尔"),
+    ("卡萨帝", "卡萨帝"),
+    ("统帅", "统帅"),
+    ("Leader", "leader"),
+    ("美的", "美的"),
+    ("小天鹅", "小天鹅"),
+    ("COLMO", "colmo"),
+    ("华凌", "华凌"),
+    ("东芝", "东芝"),
+    ("海信", "海信"),
+    ("Vidda", "vidda"),
+    ("格力", "格力"),
+    ("TCL", "tcl"),
+    ("创维", "创维"),
+    ("美菱", "美菱"),
+    ("奥克斯", "奥克斯"),
+    ("A.O.史密斯", "a.o.史密斯"),
+    ("西门子", "西门子"),
+    ("博世", "博世"),
+    ("万家乐", "万家乐"),
+    ("方太", "方太"),
+    ("小鸭", "小鸭"),
+    ("科龙", "科龙"),
 ];
 
 /// §6.2.3 名称中无品牌时，仅按这些完整型号补充品牌。
@@ -290,15 +317,24 @@ const MODEL_BRANDS: [(&str, &str); 5] = [
 ];
 
 /// 文本首或尾唯一出现的品牌写法（忽略大小写）；未出现或多个品牌时为 `None`。
-fn edge_brand(text: &str) -> Option<&'static str> {
+fn edge_brand(text: &str) -> Option<(&'static str, &'static str)> {
     let lower = text.to_lowercase();
-    let mut found = APPLIANCE_BRANDS.into_iter().filter(|brand| {
-        let brand = brand.to_lowercase();
-        lower.starts_with(&brand) || lower.ends_with(&brand)
-    });
+    let mut found = APPLIANCE_BRANDS
+        .into_iter()
+        .filter(|(_, brand_lower)| lower.starts_with(brand_lower) || lower.ends_with(brand_lower));
     match (found.next(), found.next()) {
         (Some(brand), None) => Some(brand),
         _ => None,
+    }
+}
+
+/// 从品类文本首或尾剥离唯一出现的品牌写法（§6.2.3），避免与商品名称提取的品牌重复拼接。
+fn strip_edge_brand<'a>(category: &'a str, brand: &'static str, brand_lower: &str) -> &'a str {
+    let len = brand.len(); // 品牌写法为 ASCII 或汉字，小写不改变字节长度。
+    if category.to_lowercase().starts_with(brand_lower) {
+        category[len..].trim()
+    } else {
+        category[..category.len() - len].trim()
     }
 }
 
@@ -309,33 +345,31 @@ fn brand_category(name: &str, code_category: &str) -> Option<String> {
     if code_category.is_empty() {
         return None;
     }
-    let mut category = code_category
+    let raw_category = code_category
         .split_once('-')
         .map_or(code_category, |(_, category)| category.trim());
     // 去掉发票式`*品类*`前缀，与发票商品名称清洗一致。
     let name = invoice::clean_product_name(name.trim());
     let name = name.trim();
-    let brand = if let Some(brand) = edge_brand(name) {
-        Some(brand)
-    } else if let Some(brand) = edge_brand(category) {
-        // 品类文本自带品牌时去掉，避免拼接后重复。
-        let len = brand.len(); // 品牌写法为 ASCII 或汉字，小写不改变字节长度。
-        category = if category.to_lowercase().starts_with(&brand.to_lowercase()) {
-            category[len..].trim()
-        } else {
-            category[..category.len() - len].trim()
-        };
-        Some(brand)
-    } else {
-        MODEL_BRANDS
-            .iter()
-            .find(|(model, _)| model.eq_ignore_ascii_case(name))
-            .map(|(_, brand)| *brand)
+    let category_brand = edge_brand(raw_category);
+    let category = match category_brand {
+        Some((brand, brand_lower)) => strip_edge_brand(raw_category, brand, brand_lower),
+        None => raw_category,
     };
-    Some(match brand {
+    let brand = edge_brand(name)
+        .map(|(brand, _)| brand)
+        .or_else(|| category_brand.map(|(brand, _)| brand))
+        .or_else(|| {
+            MODEL_BRANDS
+                .iter()
+                .find(|(model, _)| model.eq_ignore_ascii_case(name))
+                .map(|(_, brand)| *brand)
+        });
+    let result = match brand {
         Some(brand) => format!("{}{category}", ledger_brand(brand)),
         None => category.to_string(),
-    })
+    };
+    (!result.is_empty()).then_some(result)
 }
 
 /// 台账专用归并写法，其余沿用销售用券财务归并；不改变其他报表口径。
@@ -416,6 +450,10 @@ impl InvoiceIndex {
     fn fill(&self, ledger: &Ledger, rows: &mut [Vec<Value>]) {
         let number = position(ledger, ledger.invoice_field);
         let status = position(ledger, "发票状态");
+        let buyer = position(ledger, "发票头/购买方名称");
+        let amount = ledger
+            .fill_invoice_details
+            .then(|| position(ledger, "发票金额"));
         for row in rows {
             let Value::Text(key) = &row[number] else {
                 continue;
@@ -426,15 +464,13 @@ impl InvoiceIndex {
             if invoice.status.trim() == "已红冲" {
                 row[status] = Value::Text("已红冲".to_string());
             }
-            let buyer = position(ledger, "发票头/购买方名称");
             if is_blank(&row[buyer]) {
                 row[buyer] = jobs::text_value(invoice.buyer_name.clone());
             }
-            if ledger.fill_invoice_details {
-                let amount = position(ledger, "发票金额");
-                if is_blank(&row[amount]) {
-                    row[amount] = invoice.total_amount.clone();
-                }
+            if let Some(amount) = amount
+                && is_blank(&row[amount])
+            {
+                row[amount] = invoice.total_amount.clone();
             }
         }
     }
@@ -1196,8 +1232,10 @@ mod tests {
             ("65a6q", "A01-电视机", "海信电视机"),
             ("vl5r-pro", "A01-电视机", "海信电视机"),
             ("65A6Q-PRO", "A01-电视机", "电视机"),
-            // 品牌出现在编码品类中。
+            // 品牌出现在编码品类中，或同时出现在商品名称与编码品类中均不得重复拼接。
             ("XQB100", "A03-小天鹅洗衣机", "美的洗衣机"),
+            ("小天鹅洗衣机XQB100", "A03-小天鹅洗衣机", "美的洗衣机"),
+            ("海尔洗衣机XQG100", "A03-海尔洗衣机", "海尔洗衣机"),
             // 无唯一品牌只填品类；编码品类无`-`时取整格。
             ("小鸭洗衣机XQB120-TD15EVB", "A03-洗衣机", "小鸭洗衣机"),
             ("科龙空调KFR-72LW/LX1-X1A", "A04-空调", "科龙空调"),
@@ -1214,6 +1252,21 @@ mod tests {
             );
         }
         assert_eq!(brand_category("海尔洗衣机", " "), None);
+        assert_eq!(brand_category("无品牌", "A03-"), None);
+    }
+
+    #[test]
+    fn ledger_rejects_precision_lost_float_identifier() {
+        let error = cell_value(
+            "发票号",
+            &RawCell::Float(2.613e19),
+            "source.xlsx",
+            "批次1",
+            3,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("超出精度范围"), "{error}");
     }
 
     #[test]

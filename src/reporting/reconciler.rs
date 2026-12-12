@@ -45,7 +45,7 @@ struct ProductEntry {
     model: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct UploadEntry {
     status: String,
     invoice_no: String,
@@ -92,18 +92,28 @@ impl TransactionReconciler {
 
         let inv_doc_idx = inv_h.require("匹配单据号", "发票明细.xlsx")?;
 
-        // 与清洗第10.12.2节一致：同一参考号只取`更新时间`最新的记录，最新时间相同而内容不同仍为冲突。
-        let mut upload_map = UniqueIndex::default();
+        // 与清洗第10.12.2节一致：跨两份已上传表合并后统一按参考号取`更新时间`最新记录，
+        // 最新时间相同而内容不同仍为冲突（报表规则第3.2节第5条）。
+        let mut upload_candidates = Vec::new();
         for (sheet, fields) in [(app_upload, app_fields), (dig_upload, dig_fields)] {
-            for (reference_no, row) in sheet.latest_by_reference()? {
-                upload_map.insert(
-                    reference_no,
+            for item in sheet.reference_rows()? {
+                upload_candidates.push((
+                    item.reference,
+                    item.updated_at,
                     UploadEntry {
-                        status: fields.status(row),
-                        invoice_no: fields.invoice(row),
+                        status: fields.status(item.row),
+                        invoice_no: fields.invoice(item.row),
                     },
-                );
+                ));
             }
+        }
+        let mut upload_map = UniqueIndex::default();
+        for (reference_no, _, entry) in crate::utils::latest::latest_by_key(
+            &upload_candidates,
+            |item| Some(item.0.as_str()),
+            |item| item.1,
+        ) {
+            upload_map.insert(reference_no.clone(), entry.clone());
         }
 
         // Index invoices and their parsed product fields by invoice number.
@@ -116,17 +126,14 @@ impl TransactionReconciler {
                     .get(inv_doc_idx)
                     .map(ToString::to_string)
                     .unwrap_or_default();
-                blue_candidates.add(
-                    &document,
-                    &cell_to_string(&row[inv_type_idx]),
-                    &cell_to_string(&row[inv_st_idx]),
-                    &invoice_no,
-                );
+                let invoice_type = cell_to_string(&row[inv_type_idx]);
+                let invoice_status = cell_to_string(&row[inv_st_idx]);
+                blue_candidates.add(&document, &invoice_type, &invoice_status, &invoice_no);
                 invoice_map.insert(
                     invoice_no,
                     InvoiceEntry {
-                        invoice_type: cell_to_string(&row[inv_type_idx]),
-                        invoice_status: cell_to_string(&row[inv_st_idx]),
+                        invoice_type,
+                        invoice_status,
                         product: ProductEntry {
                             category: cell_to_string(&row[inv_category_idx]),
                             brand: cell_to_string(&row[inv_brand_idx]),
@@ -1182,6 +1189,64 @@ mod tests {
             vec![
                 "发票明细索引：1 个键对应多条内容不同的记录，已按未命中处理（inv-prod-diff）"
                     .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn cross_file_upload_reference_prefers_newer_updated_at() {
+        use calamine::Data;
+        let header = vec![
+            Data::String("检索参考号".into()),
+            Data::String("状态".into()),
+            Data::String("发票号码".into()),
+            Data::String("补贴金额".into()),
+            Data::String("更新时间".into()),
+        ];
+        let row = |reference: &str, status: &str, inv: &str, ts: &str| {
+            vec![
+                Data::String(reference.into()),
+                Data::String(status.into()),
+                Data::String(inv.into()),
+                Data::Int(100),
+                Data::DateTimeIso(ts.into()),
+            ]
+        };
+        let app_upload = SheetData::new(vec![
+            header.clone(),
+            row("R1", "审核失败", "INV-OLD", "2026-01-01T09:00:00"),
+            row("R-TIE", "审核失败", "INV-A", "2026-01-02T10:00:00"),
+        ]);
+        let dig_upload = SheetData::new(vec![
+            header,
+            row("R1", "已回款", "INV-NEW", "2026-01-02T10:00:00"),
+            row("R-TIE", "已回款", "INV-B", "2026-01-02T10:00:00"),
+        ]);
+        let invoices = SheetData::new(vec![vec![
+            Data::String("数电发票号码".into()),
+            Data::String("开票类型".into()),
+            Data::String("开票状态".into()),
+            Data::String("大类".into()),
+            Data::String("品牌".into()),
+            Data::String("主要商品名称".into()),
+            Data::String("匹配单据号".into()),
+        ]]);
+        let reconciler =
+            TransactionReconciler::from_inputs(&app_upload, &dig_upload, &invoices, &empty_sales())
+                .unwrap();
+
+        let newer = reconciler.reconcile("R1", "");
+        assert_eq!(newer.status, "已回款");
+        assert_eq!(newer.invoice_no, "INV-NEW");
+
+        // 跨文件更新时间并列且内容不同时仍判冲突并按未命中处理。
+        let tie = reconciler.reconcile("R-TIE", "");
+        assert_eq!(tie.status, "未提交");
+        assert!(tie.invoice_no.is_empty());
+        assert_eq!(
+            reconciler.warnings(),
+            vec![
+                "已上传明细索引：1 个键对应多条内容不同的记录，已按未命中处理（R-TIE）".to_string()
             ]
         );
     }

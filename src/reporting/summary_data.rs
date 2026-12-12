@@ -109,6 +109,25 @@ pub(crate) struct SummaryMetrics {
     duplicate_uploads: usize,
 }
 
+/// 两份已上传表按 `实时清分UUID` 去重后的结果，由汇总指标与审核失败明细共用。
+pub(crate) struct CurrentUploads<'a> {
+    app: Vec<&'a Vec<Data>>,
+    dig: Vec<&'a Vec<Data>>,
+    duplicates: usize,
+}
+
+impl<'a> CurrentUploads<'a> {
+    pub fn from_sheets(app_up: &'a SheetData, dig_up: &'a SheetData) -> Result<Self, String> {
+        let (app, app_dup) = UploadSheet::new(app_up, APPLIANCE_UPLOAD).current()?;
+        let (dig, dig_dup) = UploadSheet::new(dig_up, DIGITAL_UPLOAD).current()?;
+        Ok(Self {
+            app,
+            dig,
+            duplicates: app_dup + dig_dup,
+        })
+    }
+}
+
 impl SummaryMetrics {
     /// 表一“金额与数量汇总”的行名与数值：（总体，未回款具体情况）。
     pub(crate) fn rows(&self) -> SummaryRows<&MetricRow, 3> {
@@ -180,10 +199,21 @@ impl SummaryMetrics {
         (overall, unpaid_detail)
     }
 
+    #[cfg(test)]
     pub(crate) fn calculate(
         sales: &SheetData,
         app_up: &SheetData,
         dig_up: &SheetData,
+    ) -> Result<Self, String> {
+        let uploads = CurrentUploads::from_sheets(app_up, dig_up)?;
+        Self::calculate_with_uploads(sales, app_up, dig_up, &uploads)
+    }
+
+    pub(crate) fn calculate_with_uploads(
+        sales: &SheetData,
+        app_up: &SheetData,
+        dig_up: &SheetData,
+        uploads: &CurrentUploads<'_>,
     ) -> Result<Self, String> {
         let sales_h = &sales.header;
         let cat_idx = sales_h.find(&["财务大类"]).ok_or("销售表缺少财务大类")?;
@@ -209,12 +239,11 @@ impl SummaryMetrics {
             }
         }
 
-        let mut duplicate_uploads = 0;
-        let mut count_uploaded = |rows: &SheetData, label: &str| -> Result<UploadTotals, String> {
-            let sheet = UploadSheet::new(rows, label);
-            let fields = sheet.fields()?;
-            let (current, duplicates) = sheet.current()?;
-            duplicate_uploads += duplicates;
+        let count_uploaded = |rows: &SheetData,
+                              current: &[&Vec<Data>],
+                              label: &str|
+         -> Result<UploadTotals, String> {
+            let fields = UploadSheet::new(rows, label).fields()?;
             let mut totals = UploadTotals::new();
             for row in current {
                 let amount = fields.subsidy(row);
@@ -225,8 +254,8 @@ impl SummaryMetrics {
             Ok(totals)
         };
 
-        let app = count_uploaded(app_up, "已上传家电电脑.xlsx")?;
-        let dig = count_uploaded(dig_up, "已上传数码.xlsx")?;
+        let app = count_uploaded(app_up, &uploads.app, APPLIANCE_UPLOAD)?;
+        let dig = count_uploaded(dig_up, &uploads.dig, DIGITAL_UPLOAD)?;
         let by_status = |status: &str| {
             let (app_amt, app_cnt) = app.get(status).copied().unwrap_or_default();
             let (dig_amt, dig_cnt) = dig.get(status).copied().unwrap_or_default();
@@ -252,7 +281,7 @@ impl SummaryMetrics {
             wait,
             fail,
             unup,
-            duplicate_uploads,
+            duplicate_uploads: uploads.duplicates,
         })
     }
 }
@@ -455,9 +484,7 @@ impl BrandOccurrence {
     }
 }
 
-pub(crate) fn build_invoice_name_index(
-    invoices: &SheetData,
-) -> Result<UniqueIndex<String>, String> {
+fn build_invoice_name_index(invoices: &SheetData) -> Result<UniqueIndex<String>, String> {
     let inv_h = &invoices.header;
     let inv_no_idx = inv_h
         .find(&["数电发票号码"])
@@ -489,8 +516,8 @@ pub(crate) struct AnomalyColors {
 pub(crate) struct DetailSection {
     headers: Vec<String>,
     rows: Vec<Vec<Data>>,
-    /// 区块内值只出现一次时需标黄的列（异常回款的交易参考号）。
-    unique_highlight: Option<u16>,
+    /// 需要静态标黄的数据行标记（异常回款中交易参考号唯一且非空的行）。
+    highlight_rows: Vec<bool>,
 }
 
 const APPLIANCE_UPLOAD: &str = "已上传家电电脑.xlsx";
@@ -518,8 +545,8 @@ impl DetailSection {
         &self.rows
     }
 
-    pub fn unique_highlight_col(&self) -> Option<u16> {
-        self.unique_highlight
+    pub fn is_highlighted(&self, index: usize) -> bool {
+        self.highlight_rows.get(index).copied().unwrap_or(false)
     }
 
     /// 前 8 列为固定字段，后接各区块附加列；状态列固定写“审核失败”。
@@ -553,21 +580,21 @@ impl DetailSection {
         Ok(Self {
             headers,
             rows,
-            unique_highlight: None,
+            highlight_rows: Vec::new(),
         })
     }
 
     /// 家电电脑审核失败行：按发票号码关联商品名称，商品名称升序，空值在后。
     fn appliance_failed_rows<'a>(
         app_up: &'a SheetData,
+        current: &[&'a Vec<Data>],
         invoice_names: &UniqueIndex<String>,
     ) -> Result<FailedRows<'a>, String> {
         let status_idx = app_up.header.require("状态", "已上传明细")?;
         let inv_idx = app_up.header.require("发票号码", APPLIANCE_UPLOAD)?;
-        let mut rows: FailedRows<'a> = UploadSheet::new(app_up, APPLIANCE_UPLOAD)
-            .current()?
-            .0
-            .into_iter()
+        let mut rows: FailedRows<'a> = current
+            .iter()
+            .copied()
             .filter(|row| cell_to_string(&row[status_idx]) == "审核失败")
             .map(|row| {
                 let name = invoice_names
@@ -585,14 +612,16 @@ impl DetailSection {
     }
 
     /// 数码审核失败行：保持源顺序，附 IMEI1、IMEI2。
-    fn digital_failed_rows(dig_up: &SheetData) -> Result<FailedRows<'_>, String> {
+    fn digital_failed_rows<'a>(
+        dig_up: &'a SheetData,
+        current: &[&'a Vec<Data>],
+    ) -> Result<FailedRows<'a>, String> {
         let status_idx = dig_up.header.require("状态", "已上传明细")?;
         let imei1_idx = dig_up.header.require("IMEI1", DIGITAL_UPLOAD)?;
         let imei2_idx = dig_up.header.require("IMEI2", DIGITAL_UPLOAD)?;
-        Ok(UploadSheet::new(dig_up, DIGITAL_UPLOAD)
-            .current()?
-            .0
-            .into_iter()
+        Ok(current
+            .iter()
+            .copied()
             .filter(|row| cell_to_string(&row[status_idx]) == "审核失败")
             .map(|row| {
                 let imei = [imei1_idx, imei2_idx]
@@ -608,13 +637,15 @@ impl DetailSection {
         app_up: &SheetData,
         invoice_names: &UniqueIndex<String>,
     ) -> Result<Self, String> {
-        let rows = Self::appliance_failed_rows(app_up, invoice_names)?;
+        let (current, _) = UploadSheet::new(app_up, APPLIANCE_UPLOAD).current()?;
+        let rows = Self::appliance_failed_rows(app_up, &current, invoice_names)?;
         Self::failed(rows, app_up, APPLIANCE_UPLOAD, &["商品名称"])
     }
 
     #[cfg(test)]
     pub(crate) fn failed_digital(dig_up: &SheetData) -> Result<Self, String> {
-        let rows = Self::digital_failed_rows(dig_up)?;
+        let (current, _) = UploadSheet::new(dig_up, DIGITAL_UPLOAD).current()?;
+        let rows = Self::digital_failed_rows(dig_up, &current)?;
         Self::failed(rows, dig_up, DIGITAL_UPLOAD, &["IMEI1", "IMEI2"])
     }
 
@@ -628,12 +659,12 @@ impl DetailSection {
         Self {
             headers: take(&source[0]).iter().map(cell_to_string).collect(),
             rows: rows.into_iter().map(take).collect(),
-            unique_highlight: None,
+            highlight_rows: Vec::new(),
         }
     }
 
     /// 异常回款：本店核销商编且粉色填充；重复参考号在前、不重复在后、空值最后，组内升序。
-    /// 不重复的交易参考号标黄。
+    /// 不重复的非空交易参考号静态标黄（与精确文本排序一致）。
     fn refund(
         refund: &SheetData,
         pink: &HashSet<u32>,
@@ -650,7 +681,8 @@ impl DetailSection {
             .enumerate()
             .skip(1)
             .filter(|(index, row)| {
-                cell_to_string(&row[merchant_idx]) == store && pink.contains(&(*index as u32 + 1))
+                cell_to_string(&row[merchant_idx]) == store
+                    && pink.contains(&refund.excel_row_num(*index))
             })
             .map(|(_, row)| row)
             .collect();
@@ -666,8 +698,15 @@ impl DetailSection {
                 reference,
             )
         });
+        let highlight_rows: Vec<bool> = rows
+            .iter()
+            .map(|row| {
+                let reference = cell_to_string(&row[ref_idx]);
+                !reference.is_empty() && reference_counts[&reference] == 1
+            })
+            .collect();
         Ok(Self {
-            unique_highlight: Some(ref_idx as u16),
+            highlight_rows,
             ..Self::leading_columns(refund, 24, rows)
         })
     }
@@ -686,7 +725,7 @@ impl DetailSection {
             .enumerate()
             .skip(1)
             .filter(|(index, _)| {
-                let row_num = *index as u32 + 1;
+                let row_num = invoices.excel_row_num(*index);
                 colors.invoice_yellow.contains(&row_num) && !colors.invoice_pink.contains(&row_num)
             })
             .map(|(_, row)| row)
@@ -726,7 +765,7 @@ impl DetailSection {
         Ok(Self {
             headers: HEADERS.iter().map(|s| (*s).to_string()).collect(),
             rows,
-            unique_highlight: None,
+            highlight_rows: Vec::new(),
         })
     }
 }
@@ -740,11 +779,22 @@ pub(crate) struct AnomalyDatasets {
 }
 
 impl AnomalyDatasets {
-    /// 先取行、后选列：多处输入同时出错时，先报的错与按表渲染时一致。
+    #[cfg(test)]
     pub fn extract(inputs: &CommonInputs, colors: &AnomalyColors) -> Result<Self, String> {
+        let uploads = CurrentUploads::from_sheets(&inputs.app_upload, &inputs.dig_upload)?;
+        Self::extract_with_uploads(inputs, colors, &uploads)
+    }
+
+    /// 先取行、后选列：多处输入同时出错时，先报的错与按表渲染时一致。
+    pub fn extract_with_uploads(
+        inputs: &CommonInputs,
+        colors: &AnomalyColors,
+        uploads: &CurrentUploads<'_>,
+    ) -> Result<Self, String> {
         let invoice_names = build_invoice_name_index(&inputs.invoices)?;
-        let app_failed = DetailSection::appliance_failed_rows(&inputs.app_upload, &invoice_names)?;
-        let dig_failed = DetailSection::digital_failed_rows(&inputs.dig_upload)?;
+        let app_failed =
+            DetailSection::appliance_failed_rows(&inputs.app_upload, &uploads.app, &invoice_names)?;
+        let dig_failed = DetailSection::digital_failed_rows(&inputs.dig_upload, &uploads.dig)?;
         let refunds = [
             DetailSection::refund(
                 &inputs.app_refund,
@@ -1158,7 +1208,10 @@ mod tests {
 
         // 4. Refund grouped: duplicates first (R_DUP, R_DUP), singletons second (R_SINGLE), empty last
         let [app_refund, dig_refund] = datasets.refunds();
-        assert_eq!(app_refund.unique_highlight_col(), Some(1));
+        assert!(!app_refund.is_highlighted(0));
+        assert!(!app_refund.is_highlighted(1));
+        assert!(app_refund.is_highlighted(2));
+        assert!(!app_refund.is_highlighted(3));
         assert_eq!(app_refund.headers().len(), 24);
         assert_eq!(column(app_refund, 1), ["R_DUP", "R_DUP", "R_SINGLE", ""]);
         assert!(dig_refund.rows().is_empty());

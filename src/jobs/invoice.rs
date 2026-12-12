@@ -11,7 +11,7 @@ use crate::utils::{dates, doc_no};
 
 use super::{
     Category, Job, MultiValueIndex, PipelineContext, amount_value, cell_amount, cell_text,
-    data_error, parse_datetime_field, pick_unique_latest, required_columns, text_value,
+    data_error, parse_datetime_field, pick_latest, required_columns, text_value,
 };
 
 #[cfg(test)]
@@ -110,7 +110,7 @@ fn select_latest_file(input_dir: &Path) -> Result<PathBuf, ProcessError> {
         });
     }
 
-    pick_unique_latest(dated, "最新日期无法唯一确定：多个文件对应同一最新日期")
+    Ok(pick_latest(dated))
 }
 
 /// 以最后一个半角星号为分隔符，仅保留星号后的商品名称；不含星号时保持不变。

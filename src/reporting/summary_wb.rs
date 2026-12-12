@@ -1,7 +1,5 @@
 use rust_decimal::Decimal;
-use rust_xlsxwriter::{
-    Color, ConditionalFormatFormula, Format, Workbook, Worksheet, column_number_to_name,
-};
+use rust_xlsxwriter::{Format, Workbook, Worksheet};
 use std::path::Path;
 
 use super::excel::{ReportError, ReportSheetBuilder};
@@ -10,8 +8,8 @@ use super::styles::StylePool;
 
 use super::data::{CommonInputs, ReportColumn};
 use super::summary_data::{
-    AnomalyColors, AnomalyDatasets, BrandOccurrence, CategoryBrandSummary, DetailSection,
-    OCCURRENCE_METRICS, SUMMARY_STATUSES, SummaryMetrics,
+    AnomalyColors, AnomalyDatasets, BrandOccurrence, CategoryBrandSummary, CurrentUploads,
+    DetailSection, OCCURRENCE_METRICS, SUMMARY_STATUSES, SummaryMetrics,
 };
 
 /// Generate Workbook 1: 国补上传情况汇总.xlsx (6 Sheets)
@@ -38,26 +36,39 @@ pub(crate) fn generate_with_inputs(
         invoice_pink: inv_colors.remove("FFFFC7CE").unwrap_or_default(),
     };
 
-    let metrics = SummaryMetrics::calculate(&inputs.sales, &inputs.app_upload, &inputs.dig_upload)?;
+    let uploads = CurrentUploads::from_sheets(&inputs.app_upload, &inputs.dig_upload)?;
+    let metrics = SummaryMetrics::calculate_with_uploads(
+        &inputs.sales,
+        &inputs.app_upload,
+        &inputs.dig_upload,
+        &uploads,
+    )?;
     let category_brands = CategoryBrandSummary::from_sales(&inputs.sales)?;
     let occurrence = BrandOccurrence::from_sales(&inputs.sales)?;
-    let datasets = AnomalyDatasets::extract(inputs, &colors)?;
+    let datasets = AnomalyDatasets::extract_with_uploads(inputs, &colors, &uploads)?;
 
     build_summary_sheet(&mut workbook, &styles, &metrics)?;
     build_category_brand_sheet(&mut workbook, &styles, &category_brands)?;
-    build_failed_records_sheet(&mut workbook, &styles, datasets.failed())?;
-    build_refund_anomaly_sheet(&mut workbook, &styles, datasets.refunds())?;
-    build_invoice_anomaly_sheet(&mut workbook, &styles, datasets.invoices())?;
+    let mut warnings: Vec<String> = [metrics.duplicate_warning(), datasets.warning()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if let Some(w) = build_failed_records_sheet(&mut workbook, &styles, datasets.failed())? {
+        warnings.push(w);
+    }
+    if let Some(w) = build_refund_anomaly_sheet(&mut workbook, &styles, datasets.refunds())? {
+        warnings.push(w);
+    }
+    if let Some(w) = build_invoice_anomaly_sheet(&mut workbook, &styles, datasets.invoices())? {
+        warnings.push(w);
+    }
     build_occurrence_sheet(&mut workbook, &styles, &occurrence)?;
 
     workbook
         .save(output_path)
         .map_err(|e| format!("保存工作簿一失败: {}", e))?;
 
-    Ok([metrics.duplicate_warning(), datasets.warning()]
-        .into_iter()
-        .flatten()
-        .collect())
+    Ok(warnings)
 }
 
 /// 按区块表头写列头，再逐行写入；列类型由表头字段名决定。
@@ -72,8 +83,12 @@ fn write_detail_section(
         .enumerate()
         .map(|(col, field)| ReportColumn::new(Some(col), field))
         .collect();
-    for row in section.rows() {
-        sheet.write_row(row, &columns)?;
+    for (index, row) in section.rows().iter().enumerate() {
+        if section.is_highlighted(index) {
+            sheet.write_highlighted_row(row, &columns)?;
+        } else {
+            sheet.write_row(row, &columns)?;
+        }
     }
     Ok(())
 }
@@ -297,7 +312,7 @@ fn build_failed_records_sheet(
     wb: &mut Workbook,
     s: &StylePool,
     [appliance, digital]: &[DetailSection; 2],
-) -> Result<(), ReportError> {
+) -> Result<Option<String>, ReportError> {
     let mut sheet = ReportSheetBuilder::new(wb, "审核失败明细", s)?;
     let widths = [14.0, 20.0, 16.0, 48.0, 24.0, 16.0, 16.0, 24.0, 38.0, 20.0];
     sheet.set_column_widths(&widths)?.write_title_block(
@@ -309,14 +324,15 @@ fn build_failed_records_sheet(
     write_detail_section(&mut sheet, appliance)?;
     sheet.write_blank_row(8.0)?;
     sheet.write_section_header(9, "数码审核失败明细")?;
-    write_detail_section(&mut sheet, digital)
+    write_detail_section(&mut sheet, digital)?;
+    Ok(sheet.take_date_warning())
 }
 
 fn build_refund_anomaly_sheet(
     wb: &mut Workbook,
     s: &StylePool,
     refunds: &[DetailSection; 2],
-) -> Result<(), ReportError> {
+) -> Result<Option<String>, ReportError> {
     let mut sheet = ReportSheetBuilder::new(wb, "异常回款明细", s)?;
     let widths = [
         32.0, 20.0, 16.0, 26.0, 26.0, 22.0, 18.0, 14.0, 14.0, 14.0, 14.0, 12.0, 24.0, 14.0, 16.0,
@@ -337,37 +353,16 @@ fn build_refund_anomaly_sheet(
             sheet.write_blank_row(8.0)?;
         }
         sheet.write_section_header(23, title)?;
-        let data_start_row = sheet.cur_row + 1;
         write_detail_section(&mut sheet, section)?;
-        if let Some(col) = section.unique_highlight_col()
-            && data_start_row < sheet.cur_row
-        {
-            let reference_col = column_number_to_name(col);
-            let first_row = data_start_row + 1;
-            let last_row = sheet.cur_row;
-            let rule = format!(
-                "=AND(${reference_col}{first_row}<>\"\",COUNTIF(${reference_col}${first_row}:${reference_col}${last_row},${reference_col}{first_row})=1)"
-            );
-            let highlight = ConditionalFormatFormula::new()
-                .set_rule(rule.as_str())
-                .set_format(Format::new().set_background_color(Color::RGB(0xFFF2CC)));
-            sheet.ws.add_conditional_format(
-                data_start_row,
-                0,
-                sheet.cur_row - 1,
-                23,
-                &highlight,
-            )?;
-        }
     }
-    Ok(())
+    Ok(sheet.take_date_warning())
 }
 
 fn build_invoice_anomaly_sheet(
     wb: &mut Workbook,
     s: &StylePool,
     section: &DetailSection,
-) -> Result<(), ReportError> {
+) -> Result<Option<String>, ReportError> {
     let mut sheet = ReportSheetBuilder::new(wb, "异常发票明细", s)?;
     let widths = [20.0, 14.0, 24.0, 18.0, 40.0, 58.0, 16.0, 22.0];
     sheet.set_column_widths(&widths)?.write_title_block(
@@ -376,7 +371,8 @@ fn build_invoice_anomaly_sheet(
         "提取规则：发票明细黄色填充区域（颜色 #FFEB9C）；按匹配单据号升序排列",
     )?;
     sheet.write_section_header(7, "黄色异常发票明细")?;
-    write_detail_section(&mut sheet, section)
+    write_detail_section(&mut sheet, section)?;
+    Ok(sheet.take_date_warning())
 }
 
 /// 报表规则第4.6节：固定品牌组横向展开四项累计金额，单行数据。
@@ -416,6 +412,7 @@ mod status_tests {
     use crate::reporting::reader::{cell_to_string, read_sheet_rows};
     use crate::reporting::unique_index::UniqueIndex;
     use calamine::Data;
+    use std::collections::HashSet;
 
     fn zip_entry(path: &Path, name: &str) -> String {
         use std::io::Read;
@@ -978,5 +975,88 @@ mod status_tests {
             "审核终止"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refund_anomaly_sheet_statically_highlights_exact_unique_references() {
+        use crate::jobs::refund::OUTPUT_FIELDS;
+        let header: Vec<Data> = OUTPUT_FIELDS
+            .iter()
+            .map(|h| Data::String((*h).into()))
+            .collect();
+        let ref_col = OUTPUT_FIELDS
+            .iter()
+            .position(|h| *h == "交易参考号")
+            .unwrap();
+        let mch_col = OUTPUT_FIELDS.iter().position(|h| *h == "核销商编").unwrap();
+        let make_row = |reference: &str| {
+            let mut row = vec![Data::String(String::new()); 24];
+            row[mch_col] = Data::String("S1".into());
+            row[ref_col] = Data::String(reference.into());
+            row
+        };
+        // "0012" 与 "12" 精确文本不同，均为唯一参考号；"DUP" 出现两次不标黄；空参考号不标黄。
+        let refund = SheetData::new(vec![
+            header.clone(),
+            make_row("DUP"),
+            make_row("0012"),
+            make_row("12"),
+            make_row("DUP"),
+            make_row(""),
+        ]);
+        let empty_refund = SheetData::new(vec![header]);
+        let empty_sheet = |cols: &[&str]| {
+            SheetData::new(vec![
+                cols.iter().map(|c| Data::String((*c).into())).collect(),
+            ])
+        };
+        let inputs = CommonInputs {
+            sales: empty_sheet(&["财务大类"]),
+            app_upload: empty_sheet(&["状态", "发票号码", "实时清分UUID", "更新时间"]),
+            dig_upload: empty_sheet(&[
+                "状态",
+                "IMEI1",
+                "IMEI2",
+                "发票号码",
+                "实时清分UUID",
+                "更新时间",
+            ]),
+            invoices: empty_sheet(&[
+                "开票时间",
+                "开票类型",
+                "数电发票号码",
+                "购方名称",
+                "主要商品名称",
+                "备注信息",
+                "开票状态",
+                "匹配单据号",
+            ]),
+            app_refund: refund,
+            dig_refund: empty_refund,
+            app_store_code: "S1".into(),
+            dig_store_code: "S1".into(),
+        };
+        let colors = AnomalyColors {
+            app_pink: HashSet::from([2, 3, 4, 5, 6]),
+            dig_pink: HashSet::new(),
+            invoice_yellow: HashSet::new(),
+            invoice_pink: HashSet::new(),
+        };
+        let datasets = AnomalyDatasets::extract(&inputs, &colors).unwrap();
+        let path = crate::test_support::unique_temp_path("refund-highlight").with_extension("xlsx");
+        let mut wb = Workbook::new();
+        build_refund_anomaly_sheet(&mut wb, &StylePool::default(), datasets.refunds()).unwrap();
+        wb.save(&path).unwrap();
+
+        let xml = zip_entry(&path, "xl/worksheets/sheet1.xml");
+        assert!(
+            !xml.contains("<conditionalFormatting"),
+            "should use static fills instead of COUNTIF conditional formatting"
+        );
+        let highlighted =
+            crate::reporting::reader::get_colored_row_indices(&path, "FFFFF2CC").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // Row 6-7: DUP, DUP (不标黄); Row 8-9: "0012", "12" (均标黄); Row 10: "" (不标黄).
+        assert_eq!(highlighted, HashSet::from([8, 9]));
     }
 }

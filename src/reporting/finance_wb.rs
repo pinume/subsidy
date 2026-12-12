@@ -1,10 +1,11 @@
-use calamine::{Data, DataType};
-use chrono::NaiveDate;
+use calamine::Data;
 use rust_xlsxwriter::Workbook;
 use std::path::Path;
 
 use super::data::{CellKind, CommonInputs, ReportColumn, SheetData};
-use super::excel::{ReportError, ReportSheetBuilder, is_blank_cell, is_date_cell};
+use super::excel::{
+    ReportError, ReportSheetBuilder, is_blank_cell, is_date_cell, parse_cell_datetime,
+};
 use super::reader::{HeaderMap, cell_to_string};
 use super::reconciler::TransactionReconciler;
 use super::styles::StylePool;
@@ -46,17 +47,21 @@ pub(crate) fn generate_with_inputs(
     )?;
 
     // Build Sheet 2: 1.门店国补发生表（银联系统直接导出，不需要加工）
-    build_store_occurrence_sheet(&mut workbook, &styles, &store_occ_rows)?;
+    if let Some(w) = build_store_occurrence_sheet(&mut workbook, &styles, &store_occ_rows)? {
+        warnings.push(w);
+    }
 
     // Build Sheet 3: 2.门店累计回款表（事业部财务下发，门店筛选自己的）
-    build_store_refund_sheet(
+    if let Some(w) = build_store_refund_sheet(
         &mut workbook,
         &styles,
         app_refund_rows,
         dig_refund_rows,
         app_store_code,
         dig_store_code,
-    )?;
+    )? {
+        warnings.push(w);
+    }
 
     // Build Sheet 4: 3.门店上传明细（从门店银联后台每月导出后汇总）
     warnings.extend(build_store_upload_sheet(
@@ -149,9 +154,7 @@ fn build_final_match_sheet(
 
         // Col 1-20: Pre-resolved from store occurrence
         for (index, column) in resolved_store_cols.iter().enumerate() {
-            column
-                .kind
-                .write(sheet.ws, s, cur_row, index as u16 + 1, column.cell(row))?;
+            sheet.write_cell(cur_row, index as u16 + 1, column.kind, column.cell(row))?;
         }
 
         let ref_num = cell_to_string(&row[s_ref_idx]);
@@ -185,14 +188,18 @@ fn build_final_match_sheet(
             .write_string_with_format(cur_row, 26, rec.red_flush_text(), &s.text_center)?;
     }
 
-    Ok(reconciler.warnings())
+    let mut warnings = reconciler.warnings();
+    if let Some(w) = sheet.take_date_warning() {
+        warnings.push(w);
+    }
+    Ok(warnings)
 }
 
 fn build_store_occurrence_sheet(
     wb: &mut Workbook,
     s: &StylePool,
     store_occ: &SheetData,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     if store_occ[0].len() < 26 {
         return Err("银联交易明细门店.xlsx: 表头不足 26 列".to_string());
     }
@@ -221,7 +228,7 @@ fn build_store_occurrence_sheet(
         sheet.write_row(row, &columns)?;
     }
 
-    Ok(())
+    Ok(sheet.take_date_warning())
 }
 
 fn build_store_refund_sheet(
@@ -231,7 +238,7 @@ fn build_store_refund_sheet(
     dig_refund: &SheetData,
     app_store_code: &str,
     dig_store_code: &str,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     if app_refund[0].len() < 24 {
         return Err("回款明细家电电脑.xlsx: 表头不足 24 列".to_string());
     }
@@ -270,7 +277,7 @@ fn build_store_refund_sheet(
     append_rows(&mut sheet, app_refund, app_store_code)?;
     append_rows(&mut sheet, dig_refund, dig_store_code)?;
 
-    Ok(())
+    Ok(sheet.take_date_warning())
 }
 
 fn build_store_upload_sheet(
@@ -397,22 +404,15 @@ fn build_store_upload_sheet(
     let mut invoice_dates = UniqueIndex::default();
     for row in &invoices[1..] {
         let key = cell_to_string(&row[inv_no]).trim().to_string();
-        let time = &row[inv_time];
-        let date = time.as_date().or_else(|| {
-            let text = cell_to_string(time);
-            NaiveDate::parse_from_str(text.get(..10)?, "%Y-%m-%d").ok()
-        });
+        let date = parse_cell_datetime(&row[inv_time]).map(|dt| dt.date());
         if let (false, Some(date)) = (key.is_empty(), date) {
             invoice_dates.insert(key, date.format("%Y-%m-%d").to_string());
         }
     }
 
-    for (up, map, label) in [
-        (app_up, &app_map, "已上传家电电脑.xlsx"),
-        (dig_up, &dig_map, "已上传数码.xlsx"),
-    ] {
-        let date_col = up.header.require("开票日期", label)?;
-        let no_col = up.header.require("发票号码", label)?;
+    for (up, map) in [(app_up, &app_map), (dig_up, &dig_map)] {
+        let no_col = map[19].source().expect("发票号码已在 resolve_indices 校验");
+        let date_col = map[59].source().expect("开票日期已在 resolve_indices 校验");
         for row in &up[1..] {
             let date = &row[date_col];
             let fixed = (!is_blank_cell(date) && !is_date_cell(date))
@@ -431,16 +431,19 @@ fn build_store_upload_sheet(
         }
     }
 
-    Ok(invoice_dates
-        .warning("发票明细开票时间按数电发票号码")
-        .into_iter()
-        .collect())
+    Ok([
+        invoice_dates.warning("发票明细开票时间按数电发票号码"),
+        sheet.take_date_warning(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use calamine::{Reader, open_workbook_auto};
+    use calamine::{DataType, Reader, open_workbook_auto};
 
     #[test]
     fn finance_preserves_terminal_status_without_mutating_shared_inputs() {
@@ -1390,5 +1393,130 @@ mod tests {
         )
         .unwrap_err();
         assert!(String::from(error).contains("发票明细.xlsx: 缺少必要列 [大类]"));
+    }
+
+    #[test]
+    fn store_upload_sheet_aligns_all_60_heterogeneous_columns() {
+        use crate::jobs::uploaded;
+        use crate::test_support::unique_temp_path;
+
+        let app_headers: Vec<&str> = uploaded::FRONT_HEADERS
+            .iter()
+            .copied()
+            .chain(uploaded::APPLIANCE_TAIL.iter().map(|f| f.synonyms[0]))
+            .chain(["补贴金额"])
+            .collect();
+        let dig_headers: Vec<&str> = uploaded::FRONT_HEADERS
+            .iter()
+            .copied()
+            .chain(uploaded::DIGITAL_TAIL.iter().map(|f| f.synonyms[0]))
+            .chain(["补贴金额"])
+            .collect();
+
+        let mut app_row = vec![Data::String(String::new()); app_headers.len()];
+        let mut dig_row = vec![Data::String(String::new()); dig_headers.len()];
+        let set_occ = |headers: &[&str], row: &mut [Data], name: &str, occ: usize, val: &str| {
+            let idx = headers
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| **h == name)
+                .nth(occ - 1)
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| panic!("missing {name} #{occ}"));
+            row[idx] = Data::String(val.into());
+        };
+
+        set_occ(&app_headers, &mut app_row, "实时清分UUID", 1, "APP-UUID");
+        set_occ(&app_headers, &mut app_row, "图片1", 1, "APP-PROOF-IMG1");
+        set_occ(&app_headers, &mut app_row, "图片1", 2, "APP-GROUP-IMG1");
+        set_occ(&app_headers, &mut app_row, "img5", 1, "APP-IMG5");
+        set_occ(&app_headers, &mut app_row, "img6", 1, "APP-IMG6");
+        set_occ(&app_headers, &mut app_row, "EEG", 1, "APP-EEG-1");
+        set_occ(&app_headers, &mut app_row, "交旧品类", 1, "APP-OLD-CAT");
+        set_occ(
+            &app_headers,
+            &mut app_row,
+            "airConditionerKitInfo",
+            1,
+            "APP-KIT",
+        );
+        set_occ(&app_headers, &mut app_row, "开票日期", 1, "2026-05-01");
+
+        set_occ(&dig_headers, &mut dig_row, "实时清分UUID", 1, "DIG-UUID");
+        set_occ(&dig_headers, &mut dig_row, "图片1", 1, "DIG-PROOF-IMG1");
+        set_occ(&dig_headers, &mut dig_row, "IMEI1", 1, "DIG-IMEI1");
+        set_occ(&dig_headers, &mut dig_row, "IMEI2", 1, "DIG-IMEI2");
+        set_occ(&dig_headers, &mut dig_row, "图片1", 2, "DIG-GROUP-IMG1");
+        set_occ(&dig_headers, &mut dig_row, "图片5", 1, "DIG-IMG5");
+        set_occ(&dig_headers, &mut dig_row, "图片6", 1, "DIG-IMG6");
+        set_occ(
+            &dig_headers,
+            &mut dig_row,
+            "oldExchangeType",
+            1,
+            "DIG-OLD-CAT",
+        );
+        set_occ(&dig_headers, &mut dig_row, "开票日期", 1, "2026-05-02");
+
+        let app_up = SheetData::new(vec![
+            app_headers
+                .iter()
+                .map(|h| Data::String((*h).into()))
+                .collect(),
+            app_row,
+        ]);
+        let dig_up = SheetData::new(vec![
+            dig_headers
+                .iter()
+                .map(|h| Data::String((*h).into()))
+                .collect(),
+            dig_row,
+        ]);
+        let invoices = SheetData::new(vec![vec![
+            Data::String("数电发票号码".into()),
+            Data::String("开票时间".into()),
+        ]]);
+
+        let path = unique_temp_path("store-upload-60col").with_extension("xlsx");
+        let mut wb = Workbook::new();
+        let warnings =
+            build_store_upload_sheet(&mut wb, &StylePool::default(), &app_up, &dig_up, &invoices)
+                .unwrap();
+        assert!(warnings.is_empty());
+        wb.save(&path).unwrap();
+
+        let mut book = open_workbook_auto(&path).unwrap();
+        let range = book
+            .worksheet_range("3.门店上传明细（从门店银联后台每月导出后汇总）")
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(range.width(), 60);
+        let rows: Vec<_> = range.rows().collect();
+        assert_eq!(rows.len(), 3);
+        let (app, dig) = (rows[1], rows[2]);
+
+        // 第 23 列（凭证 图片1）与第 28 列（组图 图片1）分别定位。
+        assert_eq!(cell_to_string(&app[22]), "APP-PROOF-IMG1");
+        assert_eq!(cell_to_string(&app[27]), "APP-GROUP-IMG1");
+        assert_eq!(cell_to_string(&dig[22]), "DIG-PROOF-IMG1");
+        assert_eq!(cell_to_string(&dig[27]), "DIG-GROUP-IMG1");
+        // 第 26–27 列：数码 IMEI1/IMEI2，家电留空。
+        assert_eq!(cell_to_string(&app[25]), "");
+        assert_eq!(cell_to_string(&app[26]), "");
+        assert_eq!(cell_to_string(&dig[25]), "DIG-IMEI1");
+        assert_eq!(cell_to_string(&dig[26]), "DIG-IMEI2");
+        // 第 32–33 列：img5/img6 与 图片5/图片6 归一化对齐。
+        assert_eq!(cell_to_string(&app[31]), "APP-IMG5");
+        assert_eq!(cell_to_string(&app[32]), "APP-IMG6");
+        assert_eq!(cell_to_string(&dig[31]), "DIG-IMG5");
+        assert_eq!(cell_to_string(&dig[32]), "DIG-IMG6");
+        // 第 45、59 列：家电 EEG 与 airConditionerKitInfo，数码留空。
+        assert_eq!(cell_to_string(&app[44]), "APP-EEG-1");
+        assert_eq!(cell_to_string(&app[58]), "APP-KIT");
+        assert_eq!(cell_to_string(&dig[44]), "");
+        assert_eq!(cell_to_string(&dig[58]), "");
+        // 第 57 列：交旧品类 / oldExchangeType 同义词对齐。
+        assert_eq!(cell_to_string(&app[56]), "APP-OLD-CAT");
+        assert_eq!(cell_to_string(&dig[56]), "DIG-OLD-CAT");
     }
 }

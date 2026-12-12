@@ -12,7 +12,7 @@ use crate::model::{Column, ColumnType, DecimalScale, Fill, ProcessError, Row, Ta
 
 use super::{
     Category, Job, MERCHANT_APPLIANCE, MERCHANT_DIGITAL, MultiValueIndex, PipelineContext,
-    PriorityOutcome, amount_value, cell_amount, cell_text, data_error, pick_unique_latest,
+    PriorityOutcome, amount_value, cell_amount, cell_text, data_error, pick_latest,
     resolve_synonym_column, text_value,
 };
 
@@ -454,10 +454,12 @@ fn for_each_batch_sheet(
 ) -> Result<(), ProcessError> {
     let path = source_file(config, input_dir)?;
     let file = path.file_name().unwrap().to_string_lossy().into_owned();
+    let mut batch_sheets = 0usize;
     for_each_sheet(
         &path,
         |name| name.trim() != "汇总",
         |grid| {
+            batch_sheets += 1;
             let mut sheet = BatchSheet {
                 file: file.clone(),
                 grid,
@@ -475,7 +477,15 @@ fn for_each_batch_sheet(
                 .collect();
             visit(&sheet)
         },
-    )
+    )?;
+    if batch_sheets == 0 {
+        return Err(ProcessError::Structure {
+            file,
+            sheet: String::new(),
+            detail: "工作簿排除“汇总”后缺少任何批次明细工作表".to_string(),
+        });
+    }
+    Ok(())
 }
 
 const HEADER_SCAN_ROWS: u32 = 20;
@@ -533,7 +543,7 @@ fn source_file(config: &RefundConfig, input_dir: &Path) -> Result<PathBuf, Proce
             ),
         });
     }
-    pick_unique_latest(candidates, "最新年份和文件名优先级相同，无法唯一确定源文件")
+    Ok(pick_latest(candidates))
 }
 
 fn run_refund(config: &RefundConfig, input_dir: &Path) -> Result<Table, ProcessError> {
@@ -543,7 +553,7 @@ fn run_refund(config: &RefundConfig, input_dir: &Path) -> Result<Table, ProcessE
         let mut columns: Vec<Option<u32>> = Vec::with_capacity(24);
         for synonyms in &config.field_synonyms {
             columns.push(
-                resolve_synonym_column(sheet.header(), synonyms, 0)
+                resolve_synonym_column(sheet.header(), synonyms)
                     .map_err(|e| sheet.structure_error(e))?,
             );
         }
@@ -613,7 +623,10 @@ impl RefundSubsidyIndex {
             let subsidy_text = subsidy.normalize().to_string();
 
             if let Value::Text(order_no) = &row.values[MERCHANT_ORDER] {
-                by_order.insert(order_no.clone(), subsidy_text.clone());
+                let key = order_no.trim();
+                if !key.is_empty() {
+                    by_order.insert(key.to_string(), subsidy_text.clone());
+                }
             }
             if let Value::Text(reference) = &row.values[REFERENCE] {
                 by_reference.insert(reference.clone(), subsidy_text.clone());
@@ -625,10 +638,13 @@ impl RefundSubsidyIndex {
         }
     }
 
-    /// 按`订单号`（主键）→`检索参考号`（次键）依次在回款明细索引中查找
+    /// 按`订单号`（主键，去首尾空白）→`检索参考号`（次键）依次在回款明细索引中查找
     /// 唯一命中的`补贴金额`；命中即停，同级歧义立即停止、不再尝试下一级。
     pub(super) fn matched(&self, order_no: &str, reference: &str) -> Option<Decimal> {
-        for (index, key) in [(&self.by_order, order_no), (&self.by_reference, reference)] {
+        for (index, key) in [
+            (&self.by_order, order_no.trim()),
+            (&self.by_reference, reference),
+        ] {
             match index.resolve(Some(key)) {
                 PriorityOutcome::Unique(value) => return Decimal::from_str(&value).ok(),
                 PriorityOutcome::Ambiguous => return None,
@@ -1577,5 +1593,65 @@ mod tests {
         );
         // 超过两位小数的不同金额不得经静默舍入合并为一个无歧义值。
         assert_eq!(index.matched("ORD-DIFF", ""), None);
+    }
+
+    #[test]
+    fn classify_and_sink_trims_order_key_and_keeps_standalone_zero_unsunk() {
+        let make = |order: &str, subsidy: &str| {
+            let mut values = vec![Value::Empty; OUTPUT_FIELDS.len()];
+            values[MERCHANT_ORDER] = Value::Text(order.to_string());
+            values[SUBSIDY_AMOUNT] = Value::Decimal(Decimal::from_str(subsidy).unwrap());
+            values
+        };
+        let rows = classify_and_sink(vec![
+            make("DUP1", "100.00"),
+            make(" DUP1 ", "-100.00"),
+            make("ZERO1", "0.00"),
+            make("NEG1", "-50.00"),
+        ]);
+        // 独立 0.00 不沉底；去空格后同单号 DUP1 正负抵消成组沉底；独立负数沉底。
+        assert_eq!(rows[0].values[MERCHANT_ORDER], Value::Text("ZERO1".into()));
+        assert_eq!(rows[0].fill, None);
+        assert_eq!(rows[1].values[MERCHANT_ORDER], Value::Text("DUP1".into()));
+        assert_eq!(rows[1].fill, Some(Fill::Pink));
+        assert_eq!(rows[2].values[MERCHANT_ORDER], Value::Text(" DUP1 ".into()));
+        assert_eq!(rows[2].fill, Some(Fill::Pink));
+        assert_eq!(rows[3].values[MERCHANT_ORDER], Value::Text("NEG1".into()));
+        assert_eq!(rows[3].fill, Some(Fill::Pink));
+
+        // §5.7：回款索引按商户订单号去首尾空白匹配。
+        let normal_table = Table {
+            columns: output_columns(),
+            rows: vec![Row {
+                values: make(" ORD-TRIM ", "88.00"),
+                fill: None,
+            }],
+        };
+        let index = RefundSubsidyIndex::from_table(&normal_table);
+        assert_eq!(
+            index.matched("ORD-TRIM", ""),
+            Some(Decimal::from_str("88.00").unwrap())
+        );
+        assert_eq!(
+            index.matched(" ORD-TRIM ", ""),
+            Some(Decimal::from_str("88.00").unwrap())
+        );
+    }
+
+    #[test]
+    fn summary_only_refund_workbook_fails_as_structure_error() {
+        let dir = unique_temp_path("refund-summary-only");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_workbook(
+            &dir.join("2026年家电类以旧换新补贴明细已经回款下发.xlsx"),
+            &[(" 汇总 ", &["统计"], &[vec!["100".to_string()]])],
+        );
+        let err = REFUND_APPLIANCE.run(&dir).unwrap_err();
+        assert!(
+            matches!(err, ProcessError::Structure { .. }),
+            "expected structure error, got {err:?}"
+        );
+        assert!(err.to_string().contains("缺少任何批次明细工作表"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

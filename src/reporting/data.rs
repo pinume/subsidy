@@ -1,7 +1,9 @@
 use super::reader::{
-    HeaderMap, cell_to_decimal, cell_to_string, extract_unique_merchant_code, read_sheet_rows,
+    HeaderMap, cell_to_decimal, cell_to_string, extract_unique_merchant_code,
+    read_sheet_rows_with_start,
 };
-use calamine::{Data, DataType};
+use calamine::Data;
+use chrono::NaiveDateTime;
 use rust_decimal::Decimal;
 use std::collections::HashSet;
 use std::ops::Deref;
@@ -58,6 +60,10 @@ impl ReportColumn {
         }
     }
 
+    pub fn source(&self) -> Option<usize> {
+        self.source
+    }
+
     pub fn cell<'a>(&self, row: &'a [Data]) -> &'a Data {
         self.source
             .and_then(|col| row.get(col))
@@ -67,6 +73,7 @@ impl ReportColumn {
 
 pub(crate) struct SheetData {
     rows: Vec<Vec<Data>>,
+    first_row: u32,
     pub header: HeaderMap,
 }
 
@@ -92,12 +99,28 @@ impl SheetData {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn new(rows: Vec<Vec<Data>>) -> Self {
-        let header = HeaderMap::from_header_row(&rows[0]);
-        Self { rows, header }
+        Self::with_first_row(rows, 1)
     }
+
+    fn with_first_row(rows: Vec<Vec<Data>>, first_row: u32) -> Self {
+        let header = HeaderMap::from_header_row(&rows[0]);
+        Self {
+            rows,
+            first_row,
+            header,
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
-        Ok(Self::new(read_sheet_rows(path)?))
+        let (rows, first_row) = read_sheet_rows_with_start(path)?;
+        Ok(Self::with_first_row(rows, first_row))
+    }
+
+    /// `rows[index]` 对应的 1 基 Excel 绝对行号（包含首行上方空白行偏移）。
+    pub fn excel_row_num(&self, index: usize) -> u32 {
+        self.first_row + index as u32
     }
 
     /// 清洗层保留重复导出：同一非空键只保留`更新时间`最新的数据行（重新提交后以最新为准），
@@ -110,7 +133,7 @@ impl SheetData {
         crate::utils::latest::latest_by_key(
             &self[1..],
             |row| Some(cell_to_string(cell(row, key_idx))).filter(|key| !key.is_empty()),
-            |row| cell(row, updated_idx).as_datetime(),
+            |row| super::excel::parse_cell_datetime(cell(row, updated_idx)),
         )
     }
 }
@@ -143,6 +166,13 @@ impl UploadFields {
     pub fn invoice(&self, row: &[Data]) -> String {
         cell_to_string(&row[self.invoice])
     }
+}
+
+/// 报表规则第3.2节第5条：单条非空参考号记录及其`更新时间`，供跨表统一取最新。
+pub(crate) struct ReferenceRow<'a> {
+    pub reference: String,
+    pub updated_at: Option<NaiveDateTime>,
+    pub row: &'a [Data],
 }
 
 impl<'a> UploadSheet<'a> {
@@ -187,17 +217,25 @@ impl<'a> UploadSheet<'a> {
         Ok((current, duplicates))
     }
 
-    /// 报表规则第3.2节第5条：同一参考号只取`更新时间`最新的候选（与清洗第10.12.2节一致）；
-    /// 最新时间并列的候选全部返回，由调用方判定冲突。空参考号不返回。
-    pub fn latest_by_reference(&self) -> Result<Vec<(String, &'a Vec<Data>)>, String> {
+    /// 报表规则第3.2节第5条：提取全部非空参考号记录及其`更新时间`，供调用方跨表合并后统一取最新。
+    pub fn reference_rows(&self) -> Result<Vec<ReferenceRow<'a>>, String> {
         let reference_idx = self.rows.header.require("检索参考号", self.label)?;
         let updated_idx = self.rows.header.require("更新时间", self.label)?;
-        Ok(self
-            .rows
-            .latest_rows(reference_idx, updated_idx)
-            .into_iter()
-            .map(|row| (cell_to_string(&row[reference_idx]), row))
-            .filter(|(reference, _)| !reference.is_empty())
+        Ok(self.rows[1..]
+            .iter()
+            .filter_map(|row| {
+                let reference = cell_to_string(row.get(reference_idx).unwrap_or(&Data::Empty));
+                if reference.is_empty() {
+                    return None;
+                }
+                let updated_at =
+                    super::excel::parse_cell_datetime(row.get(updated_idx).unwrap_or(&Data::Empty));
+                Some(ReferenceRow {
+                    reference,
+                    updated_at,
+                    row,
+                })
+            })
             .collect())
     }
 }
@@ -279,7 +317,7 @@ mod tests {
         assert_eq!(inputs.app_store_code, "001");
         assert_eq!(inputs.app_upload[1][1], "审核终止");
         assert_eq!(
-            read_sheet_rows(&root.join("已上传家电电脑.xlsx")).unwrap()[1][1],
+            super::super::reader::read_sheet_rows(&root.join("已上传家电电脑.xlsx")).unwrap()[1][1],
             "审核终止"
         );
         std::fs::remove_dir_all(&root).unwrap();

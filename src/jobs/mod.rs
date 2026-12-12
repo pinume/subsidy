@@ -238,13 +238,12 @@ pub(crate) fn parse_datetime_field(
 pub(crate) fn resolve_synonym_column(
     header: &[String],
     synonyms: &[&str],
-    column_offset: u32,
 ) -> Result<Option<u32>, String> {
     let found: Vec<u32> = header
         .iter()
         .enumerate()
         .filter(|(_, name)| synonyms.contains(&name.as_str()))
-        .map(|(position, _)| column_offset + position as u32 + 1)
+        .map(|(position, _)| position as u32 + 1)
         .collect();
     match found.as_slice() {
         [] => Ok(None),
@@ -262,7 +261,7 @@ pub(crate) fn required_columns<const N: usize>(
 ) -> Result<[u32; N], String> {
     let mut columns = [0; N];
     for (column, field) in columns.iter_mut().zip(fields) {
-        *column = resolve_synonym_column(header, &[field], 0)?
+        *column = resolve_synonym_column(header, &[field])?
             .ok_or_else(|| format!("缺少必需字段：{field}"))?;
     }
     Ok(columns)
@@ -279,30 +278,13 @@ pub(crate) fn build_match_doc_no(date: &Value, doc_no_value: &str) -> String {
         .unwrap_or_default()
 }
 
-/// 在`(路径, 排序键)`候选中选择键最大的唯一一项；键并列时判定为无法唯一确定并报错。
-pub(crate) fn pick_unique_latest<K: Ord + Copy>(
-    dated: Vec<(PathBuf, K)>,
-    ambiguous_detail: &str,
-) -> Result<PathBuf, ProcessError> {
-    let max_key = dated.iter().map(|(_, key)| *key).max().unwrap();
-    let mut latest: Vec<_> = dated
+/// 在非空 `(路径, 排序键)` 候选中选择排序键最大的路径（调用方已由 `list_excel_files` 保证主名唯一）。
+pub(crate) fn pick_latest<K: Ord + Copy>(dated: Vec<(PathBuf, K)>) -> PathBuf {
+    dated
         .into_iter()
-        .filter(|(_, key)| *key == max_key)
-        .collect();
-    if latest.len() > 1 {
-        let names = latest
-            .iter()
-            .filter_map(|(path, _)| path.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("、");
-        return Err(ProcessError::Structure {
-            file: names,
-            sheet: String::new(),
-            detail: ambiguous_detail.to_string(),
-        });
-    }
-    Ok(latest.pop().unwrap().0)
+        .max_by_key(|(_, key)| *key)
+        .expect("candidates non-empty")
+        .0
 }
 
 pub mod coupons;

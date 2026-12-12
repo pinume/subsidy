@@ -1,9 +1,10 @@
 use calamine::{Data, DataType};
-use rust_xlsxwriter::{ExcelDateTime, Format, Workbook, Worksheet, XlsxError};
+use chrono::NaiveDateTime;
+use rust_xlsxwriter::{Format, Workbook, Worksheet, XlsxError};
 
 use super::data::{CellKind, ReportColumn};
 use super::reader::{cell_to_decimal, cell_to_string};
-use super::styles::StylePool;
+use super::styles::{CellFormats, StylePool};
 
 /// 报表写出错误：统一承接 xlsx 写出错误与既有文本错误，可用 `?` 转回调用方的 `String`。
 #[derive(Debug)]
@@ -33,40 +34,66 @@ impl From<ReportError> for String {
     }
 }
 
-pub(crate) fn write_date_cell(
+/// 汇总单张表的日期解析告警（总数 + 前 5 个样例），避免逐格刷屏 `stderr`。
+#[derive(Default)]
+struct DateParseWarnings {
+    count: usize,
+    samples: Vec<String>,
+}
+
+impl DateParseWarnings {
+    fn record(&mut self, row: u32, col: u16, value: &str) {
+        self.count += 1;
+        if self.samples.len() < 5 {
+            self.samples
+                .push(format!("第{}行第{}列 '{}'", row + 1, col + 1, value));
+        }
+    }
+
+    fn take(&mut self, sheet_name: &str) -> Option<String> {
+        if self.count == 0 {
+            return None;
+        }
+        let count = std::mem::take(&mut self.count);
+        let samples = std::mem::take(&mut self.samples);
+        Some(format!(
+            "工作表「{sheet_name}」有 {count} 个日期值无法解析，已保留原文本（{}）",
+            samples.join("、")
+        ))
+    }
+}
+
+/// 严格解析报表单元格中的日期/时间：仅接受原生 Excel 日期（`DateTime`/`DateTimeIso`）
+/// 或 `utils::dates::parse_date_text` 支持的标准文本格式；拒绝普通数值及含冒号/连字符的杂项文本。
+pub(crate) fn parse_cell_datetime(cell: &Data) -> Option<NaiveDateTime> {
+    match cell {
+        Data::DateTime(_) | Data::DateTimeIso(_) => cell.as_datetime(),
+        Data::String(text) => crate::utils::dates::parse_date_text(text),
+        _ => None,
+    }
+}
+
+fn write_date_cell(
     ws: &mut Worksheet,
     row: u32,
     col: u16,
     cell: &Data,
     format: &Format,
+    warnings: &mut DateParseWarnings,
 ) -> Result<(), ReportError> {
     if is_blank_cell(cell) {
         ws.write_string_with_format(row, col, "", format)?;
         return Ok(());
     }
 
-    if let Some(value) = cell.as_datetime() {
-        ws.write_datetime_with_format(row, col, value, format)?;
+    if let Some(datetime) = parse_cell_datetime(cell) {
+        ws.write_datetime_with_format(row, col, datetime, format)?;
         return Ok(());
     }
 
     let value = cell_to_string(cell);
-    match ExcelDateTime::parse_from_str(&value) {
-        Ok(datetime) => {
-            ws.write_datetime_with_format(row, col, datetime, format)?;
-        }
-        Err(error) => {
-            eprintln!(
-                "[警告] 工作表「{}」第 {} 行第 {} 列日期值 '{}' 无法解析，已保留原文本: {}",
-                ws.name(),
-                row + 1,
-                col + 1,
-                value,
-                error
-            );
-            ws.write_string_with_format(row, col, value, format)?;
-        }
-    }
+    warnings.record(row, col, &value);
+    ws.write_string_with_format(row, col, value, format)?;
     Ok(())
 }
 
@@ -75,12 +102,12 @@ pub(crate) fn is_blank_cell(cell: &Data) -> bool {
     matches!(cell, Data::Empty) || matches!(cell, Data::String(text) if text.trim().is_empty())
 }
 
-/// 与 `write_date_cell` 相同的日期有效性判断：原生日期或当前解析器可识别的文本。
+/// 与 `write_date_cell` 相同的日期有效性判断：原生日期或严格解析器可识别的文本。
 pub(crate) fn is_date_cell(cell: &Data) -> bool {
-    cell.as_datetime().is_some() || ExcelDateTime::parse_from_str(&cell_to_string(cell)).is_ok()
+    parse_cell_datetime(cell).is_some()
 }
 
-pub(crate) fn write_decimal_cell(
+fn write_decimal_cell(
     ws: &mut Worksheet,
     row: u32,
     col: u16,
@@ -97,24 +124,29 @@ pub(crate) fn write_decimal_cell(
 }
 
 impl CellKind {
-    pub fn write(
+    fn write(
         self,
         ws: &mut Worksheet,
-        s: &StylePool,
+        formats: &CellFormats,
         row: u32,
         col: u16,
         cell: &Data,
+        warnings: &mut DateParseWarnings,
     ) -> Result<(), ReportError> {
         match self {
-            Self::Date => write_date_cell(ws, row, col, cell, &s.date),
-            Self::DateTime => write_date_cell(ws, row, col, cell, &s.datetime),
-            Self::Money => write_decimal_cell(ws, row, col, cell, &s.money, &s.text_right),
-            Self::Percent => write_decimal_cell(ws, row, col, cell, &s.percent, &s.text_right),
+            Self::Date => write_date_cell(ws, row, col, cell, &formats.date, warnings),
+            Self::DateTime => write_date_cell(ws, row, col, cell, &formats.datetime, warnings),
+            Self::Money => {
+                write_decimal_cell(ws, row, col, cell, &formats.money, &formats.text_right)
+            }
+            Self::Percent => {
+                write_decimal_cell(ws, row, col, cell, &formats.percent, &formats.text_right)
+            }
             Self::Text | Self::CenteredText => {
                 let format = if matches!(self, Self::CenteredText) {
-                    &s.text_center
+                    &formats.text_center
                 } else {
-                    &s.text_left
+                    &formats.text_left
                 };
                 ws.write_string_with_format(row, col, cell_to_string(cell), format)?;
                 Ok(())
@@ -125,16 +157,17 @@ impl CellKind {
 
 fn write_report_row(
     ws: &mut Worksheet,
-    styles: &StylePool,
+    formats: &CellFormats,
     index: u32,
     row: &[Data],
     columns: &[ReportColumn],
+    warnings: &mut DateParseWarnings,
 ) -> Result<(), ReportError> {
     ws.set_row_height(index, 22.0)?;
     for (col, column) in columns.iter().enumerate() {
         column
             .kind
-            .write(ws, styles, index, col as u16, column.cell(row))?;
+            .write(ws, formats, index, col as u16, column.cell(row), warnings)?;
     }
     Ok(())
 }
@@ -144,6 +177,7 @@ pub(crate) struct ReportSheetBuilder<'a> {
     pub ws: &'a mut Worksheet,
     pub styles: &'a StylePool,
     pub cur_row: u32,
+    date_warnings: DateParseWarnings,
 }
 
 impl<'a> ReportSheetBuilder<'a> {
@@ -158,6 +192,7 @@ impl<'a> ReportSheetBuilder<'a> {
             ws,
             styles,
             cur_row: 0,
+            date_warnings: DateParseWarnings::default(),
         })
     }
 
@@ -242,14 +277,59 @@ impl<'a> ReportSheetBuilder<'a> {
         Ok(self)
     }
 
+    pub fn write_cell(
+        &mut self,
+        row: u32,
+        col: u16,
+        kind: CellKind,
+        cell: &Data,
+    ) -> Result<(), ReportError> {
+        kind.write(
+            self.ws,
+            &self.styles.normal_cells,
+            row,
+            col,
+            cell,
+            &mut self.date_warnings,
+        )
+    }
+
     pub fn write_row(
         &mut self,
         row: &[Data],
         columns: &[ReportColumn],
     ) -> Result<&mut Self, ReportError> {
-        write_report_row(self.ws, self.styles, self.cur_row, row, columns)?;
+        self.write_row_with_formats(row, columns, &self.styles.normal_cells)
+    }
+
+    pub fn write_highlighted_row(
+        &mut self,
+        row: &[Data],
+        columns: &[ReportColumn],
+    ) -> Result<&mut Self, ReportError> {
+        self.write_row_with_formats(row, columns, &self.styles.highlight_cells)
+    }
+
+    fn write_row_with_formats(
+        &mut self,
+        row: &[Data],
+        columns: &[ReportColumn],
+        formats: &CellFormats,
+    ) -> Result<&mut Self, ReportError> {
+        write_report_row(
+            self.ws,
+            formats,
+            self.cur_row,
+            row,
+            columns,
+            &mut self.date_warnings,
+        )?;
         self.cur_row += 1;
         Ok(self)
+    }
+
+    pub fn take_date_warning(&mut self) -> Option<String> {
+        self.date_warnings.take(&self.ws.name())
     }
 }
 
@@ -263,6 +343,7 @@ mod tests {
         let styles = StylePool::default();
         let mut wb = Workbook::new();
         let ws = wb.add_worksheet();
+        let mut warnings = DateParseWarnings::default();
         for (row, cell) in [
             Data::String("3000,00".into()),
             Data::String("12.5".into()),
@@ -272,7 +353,7 @@ mod tests {
         .enumerate()
         {
             CellKind::Money
-                .write(ws, &styles, row as u32, 0, cell)
+                .write(ws, &styles.normal_cells, row as u32, 0, cell, &mut warnings)
                 .unwrap();
         }
         wb.save(&path).unwrap();
@@ -283,6 +364,72 @@ mod tests {
         assert_eq!(rows[1][0], Data::Float(12.5));
         // 空值留空，不写 0：读回时该行不在数据区内。
         assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn strict_date_parsing_accepts_slash_and_rejects_colon_text_ranges_and_floats() {
+        let path = crate::test_support::unique_temp_path("date-strict").with_extension("xlsx");
+        let styles = StylePool::default();
+        let mut wb = Workbook::new();
+        let mut builder = ReportSheetBuilder::new(&mut wb, "日期测试", &styles).unwrap();
+        let col = [ReportColumn::new(Some(0), "交易完成时间")];
+        let cases = [
+            Data::String("2026/01/02 10:30:45".into()),
+            Data::String("2026-01-02 10:30:45".into()),
+            Data::DateTimeIso("2026-11-01T09:00:00".into()),
+            Data::String("错误:待查".into()),
+            Data::String("2026-05-01 至 2026-05-03".into()),
+            Data::Float(202610.0),
+            Data::Empty,
+        ];
+        assert!(is_date_cell(&cases[0]));
+        assert!(is_date_cell(&cases[1]));
+        assert!(is_date_cell(&cases[2]));
+        assert!(!is_date_cell(&cases[3]));
+        assert!(!is_date_cell(&cases[4]));
+        assert!(!is_date_cell(&cases[5]));
+        assert!(!is_date_cell(&cases[6]));
+        for cell in &cases {
+            builder.write_row(std::slice::from_ref(cell), &col).unwrap();
+        }
+        let warning = builder.take_date_warning().unwrap();
+        assert!(
+            warning.contains("工作表「日期测试」有 3 个日期值无法解析"),
+            "{warning}"
+        );
+        assert!(warning.contains("错误:待查"), "{warning}");
+        assert!(warning.contains("2026-05-01 至 2026-05-03"), "{warning}");
+        assert!(warning.contains("202610"), "{warning}");
+        wb.save(&path).unwrap();
+        let rows = super::super::reader::read_sheet_rows(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            rows[0][0]
+                .as_datetime()
+                .unwrap()
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string(),
+            "2026-01-02 10:30:45"
+        );
+        assert_eq!(
+            rows[1][0]
+                .as_datetime()
+                .unwrap()
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string(),
+            "2026-01-02 10:30:45"
+        );
+        assert_eq!(
+            rows[2][0]
+                .as_datetime()
+                .unwrap()
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string(),
+            "2026-11-01 09:00:00"
+        );
+        assert_eq!(rows[3][0], Data::String("错误:待查".into()));
+        assert_eq!(rows[4][0], Data::String("2026-05-01 至 2026-05-03".into()));
+        assert_eq!(rows[5][0], Data::String("202610".into()));
     }
 
     #[test]
