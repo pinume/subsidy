@@ -147,55 +147,41 @@ fn real_dataset_invariants() {
         .skip(1)
         .filter_map(|row| row[5].as_f64())
         .sum();
-    assert!((number(6, 5) * 10000.0 - subsidy_total).abs() < 0.01);
+    // 合计是家电电脑、数码各自舍入到 0.01 万元后再相加，与精确补贴额之差不超过 100 元。
+    let displayed_yuan = number(6, 5) * 10000.0;
+    let gap = (displayed_yuan - subsidy_total).abs();
+    assert!(
+        gap < 100.0 + 0.01,
+        "汇总合计 {displayed_yuan} 与销售用券补贴额 {subsidy_total} 相差 {gap} 元，超过两位小数舍入范围"
+    );
 
     let r_cat = wb1.worksheet_range("品类品牌汇总").unwrap();
     assert!(r_cat.height() > 5);
-    assert_eq!(r_cat.width(), 12);
-    for (col, label, unit) in [
-        (2, "国补发生额", "金额（万元）"),
-        (4, "已上传", "金额（万元）"),
-        (6, "未上传", "金额（万元）"),
-        (8, "今日上传", "金额（元）"),
-        (10, "本月单月累计上传", "金额（元）"),
+    assert_eq!(r_cat.width(), 10);
+    for (col, label) in [
+        (2, "国补发生额"),
+        (4, "未上传"),
+        (6, "今日上传"),
+        (8, "本月单月累计上传"),
     ] {
         assert_eq!(r_cat.get_value((3, col)), Some(&Data::String(label.into())));
-        assert_eq!(r_cat.get_value((4, col)), Some(&Data::String(unit.into())));
+        assert_eq!(
+            r_cat.get_value((4, col)),
+            Some(&Data::String("金额（万元）".into()))
+        );
     }
-    // 每行满足 国补发生额 = 已上传 + 未上传；非数码大类的总计行等于该大类各品牌 5 组之和；数码大类合并 A:B 为单行总计。
-    let cat_num = |cell: &Data| match cell {
-        Data::String(text) if text == "-" => 0.0,
-        other => other.as_f64().unwrap(),
-    };
-    let mut block_sums = [(0.0f64, 0.0f64); 5];
-    let mut block_brands = 0usize;
+    // 各大类不另附总计；末行是全部大类的合计。数码合并 A:B 为单行。
     let mut digital_rows = 0usize;
-    for row in r_cat.rows().skip(5) {
-        assert!((cat_num(&row[2]) - (cat_num(&row[4]) + cat_num(&row[6]))).abs() < 0.0001);
-        assert_eq!(cat_num(&row[3]), cat_num(&row[5]) + cat_num(&row[7]));
+    let data_rows: Vec<_> = r_cat.rows().skip(5).collect();
+    let (last, body) = data_rows.split_last().unwrap();
+    assert_eq!(last[0], Data::String("总计".into()));
+    assert!(last[1].is_empty());
+    for row in body {
+        assert_ne!(row[1], Data::String("总计".into()));
         if row[0] == Data::String("数码".into()) && row[1].is_empty() {
-            assert_eq!(block_brands, 0, "数码单行合并前存在未闭合的大类块");
             digital_rows += 1;
-        } else if row[1] == Data::String("总计".into()) {
-            assert!(block_brands > 0);
-            for (idx, (expected_amt, expected_cnt)) in block_sums.into_iter().enumerate() {
-                let col = 2 + idx * 2;
-                let tol = if idx < 3 { 0.0001 } else { 0.01 };
-                assert!((cat_num(&row[col]) - expected_amt).abs() < tol);
-                assert_eq!(cat_num(&row[col + 1]), expected_cnt);
-            }
-            block_sums = [(0.0, 0.0); 5];
-            block_brands = 0;
-        } else {
-            block_brands += 1;
-            for (idx, slot) in block_sums.iter_mut().enumerate() {
-                let col = 2 + idx * 2;
-                slot.0 += cat_num(&row[col]);
-                slot.1 += cat_num(&row[col + 1]);
-            }
         }
     }
-    assert_eq!(block_brands, 0, "品类品牌汇总末尾缺少总计行");
     assert_eq!(digital_rows, 1, "品类品牌汇总应仅包含一行合并后的数码汇总");
 
     // 异常发票明细：按匹配单据号（第8列）升序，空值置后。

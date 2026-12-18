@@ -147,6 +147,20 @@ mod tests {
     }
 
     #[test]
+    fn a_second_lock_on_the_same_output_fails_until_the_first_is_dropped() {
+        let base = unique_temp_path("run-lock");
+        let input = base.join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        let output = ensure_output_dir(&input).unwrap();
+        let first = acquire_run_lock(&output).unwrap();
+        let error = acquire_run_lock(&output).unwrap_err();
+        assert!(error.to_string().contains("无法取得运行锁"), "{error}");
+        drop(first);
+        let _second = acquire_run_lock(&output).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn all_lifecycle_failures_are_isolated_and_next_category_publishes() {
         for stage in ["business", "write", "replace"] {
             for panic in [false, true] {

@@ -124,7 +124,7 @@ fn zero_denominator_after_roundtrip_returns_zero_percent() {
 }
 
 /// 品类品牌汇总：同一品类、品牌、状态下金额与数量理论上同时抵消为零，
-/// 报表应显示“-”（条件见 `summary_wb.rs`：`amt.is_zero() && cnt == 0`）。
+/// 报表留空（条件见 `summary_wb.rs`：`amt.is_zero() && cnt == 0`）。
 #[test]
 fn zero_amount_and_count_summary_cell_stays_zero_after_roundtrip() {
     let columns = vec![
@@ -188,14 +188,14 @@ fn zero_amount_and_count_summary_cell_stays_zero_after_roundtrip() {
         ]
         .into_iter()
         .all(|(amt, cnt)| amt.is_zero() && cnt == 0);
-        eprintln!("[汇总格] {name}: 金额 {amount}，数量 {count}，显示“-”={shows_dash}");
+        eprintln!("[汇总格] {name}: 金额 {amount}，数量 {count}，留空={shows_dash}");
         if !shows_dash {
             failures.push(format!("{name}: 金额 {amount}，数量 {count}"));
         }
     }
     assert!(
         failures.is_empty(),
-        "理论为零的汇总格往返后不再显示“-”：{failures:#?}"
+        "理论为零的汇总格往返后不再留空：{failures:#?}"
     );
 }
 

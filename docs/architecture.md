@@ -64,7 +64,7 @@
 
 清洗后的 XLSX 是清洗与报表的边界，日期类型和异常颜色从文件读取。原始表与标准明细使用不同读取器，分别维护各自的数据契约。
 
-金额清洗与计算使用 `Decimal`；写入 XLSX 数值单元格时转为 `f64`，报表读取时用 `Decimal::from_f64` 转回。写出不因 `0.00` 显示格式而舍入。`from_f64` 约保留15位有效数字；`from_f64_retain` 会保留二进制尾差，影响零值判断、零分母比率和短横线显示，因此由 `clippy.toml` 禁用。真实 XLSX 往返契约由 `src/reporting/float_roundtrip_tests.rs` 验证。
+金额清洗与计算使用 `Decimal`；写入 XLSX 数值单元格时转为 `f64`，报表读取时用 `Decimal::from_f64` 转回。写出不因 `0.00` 显示格式而舍入。`from_f64` 约保留15位有效数字；`from_f64_retain` 会保留二进制尾差，影响零值判断、零分母比率和品类品牌汇总的零值留白，因此由 `clippy.toml` 禁用。真实 XLSX 往返契约由 `src/reporting/float_roundtrip_tests.rs` 验证。
 
 ## 运行与验证
 
