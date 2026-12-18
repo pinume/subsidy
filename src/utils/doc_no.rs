@@ -19,14 +19,22 @@ impl MatchDocNo {
         Some(Self(format!("{}{}", date.format("%y%m%d"), stripped)))
     }
 
-    /// 从备注文本中按正则提取唯一的销售日期与单据号，生成匹配单据号；
-    /// 任一字段未命中或存在歧义（多个不同候选值）时返回`None`。
+    /// 从备注文本中按标准格式提取唯一的销售日期与 10 位单据号，生成匹配单据号；
+    /// 不做错误修正，任一字段未命中、格式不符或存在歧义时返回`None`。
     pub fn from_remark(remark: &str) -> Option<Self> {
-        let fixed = apply_known_remark_fixes(remark);
-
         let dates_found: HashSet<NaiveDate> = date_label_regex()
-            .captures_iter(&fixed)
-            .filter_map(|caps| parse_labeled_date(&caps[1], &caps[2], &caps[3]))
+            .captures_iter(remark)
+            .filter(|caps| {
+                let matched = caps.get(0).unwrap();
+                matched.as_str().ends_with('日')
+                    || !remark[matched.end()..].starts_with(|c: char| c.is_ascii_digit())
+            })
+            .filter_map(|caps| {
+                let (y, m, d) = [1, 4, 7, 10]
+                    .into_iter()
+                    .find_map(|i| Some((caps.get(i)?, caps.get(i + 1)?, caps.get(i + 2)?)))?;
+                parse_labeled_date(y.as_str(), m.as_str(), d.as_str())
+            })
             .collect();
         if dates_found.len() != 1 {
             return None;
@@ -34,15 +42,17 @@ impl MatchDocNo {
         let date = *dates_found.iter().next().unwrap();
 
         let stripped_doc_nos: HashSet<&str> = doc_no_label_regex()
-            .captures_iter(&fixed)
+            .captures_iter(remark)
             .map(|caps| strip_receipt_prefix(caps.get(1).unwrap().as_str()))
             .collect();
         if stripped_doc_nos.len() != 1 {
             return None;
         }
         let stripped = *stripped_doc_nos.iter().next().unwrap();
-        let normalized = normalize_document_no(stripped)?;
-        Some(Self(format!("{}{}", date.format("%y%m%d"), normalized)))
+        if stripped.len() != 10 {
+            return None;
+        }
+        Some(Self(format!("{}{}", date.format("%y%m%d"), stripped)))
     }
 
     pub fn into_string(self) -> String {
@@ -50,19 +60,17 @@ impl MatchDocNo {
     }
 }
 
-/// cleaning-rules.md 3.4 节已确认的定向修正，作用于整条备注文本。
-fn apply_known_remark_fixes(remark: &str) -> String {
-    remark
-        .replace("2026-0101", "2026-01-01")
-        .replace("202601-04", "2026-01-04")
-        .replace("2026-26-29", "2026-06-29")
-}
-
 fn date_label_regex() -> &'static Regex {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?:销售日期|购机日期)[：:、\s]*([0-9]{4}|[0-9]{2})[-./年]([0-9]{1,2})[-./月]([0-9]{1,2})日?",
-        )
+        Regex::new(concat!(
+            r"(?:销售日期|购机日期)[：:、\s]*",
+            r"(?:",
+            r"([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})",
+            r"|([0-9]{4})/([0-9]{1,2})/([0-9]{1,2})",
+            r"|([0-9]{4})\.([0-9]{1,2})\.([0-9]{1,2})",
+            r"|([0-9]{4})年([0-9]{1,2})月([0-9]{1,2})日?",
+            r")",
+        ))
         .unwrap()
     });
     &RE
@@ -76,33 +84,13 @@ fn doc_no_label_regex() -> &'static Regex {
 }
 
 fn parse_labeled_date(year: &str, month: &str, day: &str) -> Option<NaiveDate> {
-    let mut year: i32 = year.parse().ok()?;
-    if year < 100 {
-        year += 2000;
-    }
-    NaiveDate::from_ymd_opt(year, month.parse().ok()?, day.parse().ok()?)
+    NaiveDate::from_ymd_opt(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?)
 }
 
 impl Deref for MatchDocNo {
     type Target = str;
     fn deref(&self) -> &Self::Target {
         &self.0
-    }
-}
-
-/// 标准化并校验单据号：10 位直接使用；11 位从首个补零段删除一个 0；
-/// `ZFP300008`定向修正为`ZFP3000008`；其余情况判定无效。
-fn normalize_document_no(raw: &str) -> Option<String> {
-    match raw.len() {
-        10 => Some(raw.to_string()),
-        11 => {
-            let zero = raw.find('0')?;
-            let mut corrected = raw.to_string();
-            corrected.remove(zero);
-            Some(corrected)
-        }
-        9 if raw == "ZFP300008" => Some("ZFP3000008".to_string()),
-        _ => None,
     }
 }
 
@@ -140,49 +128,37 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_document_no_lengths() {
-        assert_eq!(
-            normalize_document_no("ZEXQ000062"),
-            Some("ZEXQ000062".to_string())
-        );
-        assert_eq!(
-            normalize_document_no("ZHLT0000524"),
-            Some("ZHLT000524".to_string())
-        );
-        assert_eq!(
-            normalize_document_no("ZFTY0000027"),
-            Some("ZFTY000027".to_string())
-        );
-        assert_eq!(
-            normalize_document_no("ZFP300008"),
-            Some("ZFP3000008".to_string())
-        );
-        assert_eq!(normalize_document_no("ZFP300009"), None); // 其他 9 位内容判定无效
-        assert_eq!(normalize_document_no("ZABC12345678"), None); // 12 位无法处理
-    }
-
-    #[test]
     fn parses_match_doc_no_from_remark() {
         assert_eq!(
             MatchDocNo::from_remark("销售日期:2026-07-28 单据号:收款ZEXQ000062").as_deref(),
             Some("260728ZEXQ000062")
         );
         assert_eq!(
-            MatchDocNo::from_remark("购机日期：2026-8-9 单据收款号：ZHLT0000524").as_deref(),
+            MatchDocNo::from_remark("购机日期：2026/8/9 单据收款号：ZHLT000524").as_deref(),
             Some("260809ZHLT000524")
         );
         assert_eq!(
-            MatchDocNo::from_remark("销售日期2026-26-29 单据号ZEXQ000062").as_deref(),
-            Some("260629ZEXQ000062")
+            MatchDocNo::from_remark("销售日期：2026.7.28 单据号：ZEXQ000062").as_deref(),
+            Some("260728ZEXQ000062")
         );
         assert_eq!(
-            MatchDocNo::from_remark("销售日期：26.02.16、单据号：ZEXQ000062").as_deref(),
-            Some("260216ZEXQ000062")
-        );
-        assert_eq!(
-            MatchDocNo::from_remark("销售日期：2026-2月21日 单据号：ZEXQ000062").as_deref(),
+            MatchDocNo::from_remark("销售日期：2026年2月21日 单据号：ZEXQ000062").as_deref(),
             Some("260221ZEXQ000062")
         );
+        // §3.4：不再对错误日期、两位年、混用分隔符或非 10 位单据号做修正，无法按标准格式提取则留空。
+        for rejected in [
+            "销售日期2026-26-29 单据号ZEXQ000062",
+            "销售日期、2026-0101单据号收款号、ZFFX000004",
+            "销售日期、202601-04单据号收款号、ZFEG000025",
+            "销售日期：26.02.16、单据号：ZEXQ000062",
+            "销售日期：2026-2月21日 单据号：ZEXQ000062",
+            "销售日期：2026-07-281 单据号：ZEXQ000062",
+            "购机日期：2026-8-9 单据收款号：ZHLT0000524",
+            "销售日期：2026-07-28 单据号：ZFP300008",
+            "销售日期：2026-07-28 单据号：ZABC12345678",
+        ] {
+            assert_eq!(MatchDocNo::from_remark(rejected), None, "{rejected}");
+        }
         // “开具购物发票日期”不得被误当作销售/购机日期使用；缺少销售/购机日期时留空。
         assert_eq!(
             MatchDocNo::from_remark("开具购物发票日期：2026-07-28 单据号：ZEXQ000062"),

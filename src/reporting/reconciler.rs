@@ -674,7 +674,7 @@ mod tests {
                 "洗衣机",
                 "美的",
                 "销售完整商品名称",
-                "flushed",
+                "done",
             ],
             &["", "", "", "", "done"],
         ]);
@@ -682,11 +682,8 @@ mod tests {
             TransactionReconciler::from_inputs(&uploads, &digital, &invoices, &sales).unwrap();
         for (reference, expected) in [
             ("done", "done-no"),
-            ("flushed", "flushed-no"),
-            ("failed", "failed-no"),
             ("mixed", "new-no"),
             ("duplicate", "duplicate-no"),
-            ("blue-red", "blue-no"),
             ("product-conflict", "done-no"),
         ] {
             let result = reconciler.reconcile(reference, "");
@@ -696,9 +693,12 @@ mod tests {
                 (result.category(), result.brand(), result.model()),
                 ("冰箱", "海尔", "发票完整商品名称")
             );
-            assert_eq!(result.is_red_flush, reference == "flushed");
+            assert!(!result.is_red_flush);
         }
         for reference in [
+            "flushed",
+            "failed",
+            "blue-red",
             "red",
             "many-done",
             "many-unfinished",
@@ -725,14 +725,14 @@ mod tests {
         let empty_upload = reconciler.reconcile("empty-upload", "");
         assert_eq!(empty_upload.invoice_no, "done-no");
         assert_eq!(empty_upload.status, "审核终止");
-        let returned = reconciler.reconcile("flushed", "已退货");
-        assert_eq!(returned.invoice_no, "flushed-no");
+        let returned = reconciler.reconcile("done", "已退货");
+        assert_eq!(returned.invoice_no, "done-no");
         assert_eq!(returned.status, "已退货");
-        assert!(returned.is_red_flush);
+        assert!(!returned.is_red_flush);
         let complete = reconciler.reconcile("sales-complete", "");
-        assert_eq!(complete.invoice_no, "flushed-no");
+        assert_eq!(complete.invoice_no, "done-no");
         assert_eq!(complete.model(), "销售完整商品名称");
-        assert!(complete.is_red_flush);
+        assert!(!complete.is_red_flush);
 
         let invalid_invoices = table(vec![vec![
             "数电发票号码",

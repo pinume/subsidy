@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use rust_decimal::Decimal;
 
-use crate::io::paths::find_excel_file;
+use crate::io::paths::{find_excel_file, find_optional_csv_file};
 use crate::io::xlsx_reader::{RawCell, SheetGrid, open_sheets};
 use crate::model::{Column, ColumnType, Fill, ProcessError, Row, Table, Value};
 use crate::utils::{numbers, text};
@@ -18,6 +18,7 @@ use super::{
 };
 
 const SOURCE_STEM: &str = "销售用券情况统计";
+const REFERENCE_FIX_STEM: &str = "参考号修正";
 #[cfg(test)]
 const FILE_NAME: &str = "销售用券情况统计.xlsx";
 const TITLE: &str = "销售用券情况统计";
@@ -190,6 +191,8 @@ impl Job for CouponsJob {
             });
         }
 
+        // 10.6：可选参考号修正表（最高优先级，绝对正确）；文件缺失或数据为空时跳过。
+        let reference_fixes = load_reference_fixes(input_dir)?;
         // 10.6.1：权威校验集缺失、结构异常或无法完整读取时必须停止，不得绕过校验；
         // 直接复用 unionpay::load_records 的全部校验（文件发现、表头、首尾结构）。
         let authority = ctx.authority(input_dir)?;
@@ -212,6 +215,7 @@ impl Job for CouponsJob {
         }
 
         let mut reconciler = SalesCouponReconciler::new(
+            &reference_fixes,
             &authority,
             &invoice_index,
             &receipts_index,
@@ -292,8 +296,9 @@ fn quantity_of(subsidy: Decimal) -> i64 {
     }
 }
 
-/// 销售用券情况统计对账器：封装参考号权威校验、发票/收款单单据号关联、品类路由与多阶段备注级联
+/// 销售用券情况统计对账器：封装参考号修正表与权威校验、发票/收款单单据号关联、品类路由与多阶段备注级联
 pub(crate) struct SalesCouponReconciler<'a> {
+    reference_fixes: &'a MultiValueIndex,
     authority: &'a HashSet<String>,
     invoice_index: &'a MultiValueIndex,
     receipts_index: &'a MultiValueIndex,
@@ -304,6 +309,7 @@ pub(crate) struct SalesCouponReconciler<'a> {
 
 impl<'a> SalesCouponReconciler<'a> {
     pub(crate) fn new(
+        reference_fixes: &'a MultiValueIndex,
         authority: &'a HashSet<String>,
         invoice_index: &'a MultiValueIndex,
         receipts_index: &'a MultiValueIndex,
@@ -311,6 +317,7 @@ impl<'a> SalesCouponReconciler<'a> {
         digital: &'a UploadStatusIndex,
     ) -> Self {
         Self {
+            reference_fixes,
             authority,
             invoice_index,
             receipts_index,
@@ -323,8 +330,12 @@ impl<'a> SalesCouponReconciler<'a> {
     pub(crate) fn reconcile_record(&mut self, record: CouponRecord) -> Row {
         let quantity = quantity_of(record.subsidy);
         let match_doc_no = build_match_doc_no(&record.doc_date, &record.doc_no);
-        let reference = reference_outcome(&record.summary, self.authority)
-            .into_unique(self.stats.ambiguous_counter(AmbiguityKind::Reference));
+        // §10.6：优先按匹配单据号查参考号修正表（命中即直接采用，不经银联权威集过滤）；未命中时回退摘要提取。
+        let reference = match self.reference_fixes.resolve(Some(&match_doc_no)) {
+            PriorityOutcome::NoHit => reference_outcome(&record.summary, self.authority),
+            outcome => outcome,
+        }
+        .into_unique(self.stats.ambiguous_counter(AmbiguityKind::Reference));
         let invoice_no = self
             .invoice_index
             .resolve(Some(&match_doc_no))
@@ -420,7 +431,9 @@ fn to_row(
         uploaded_by_invoice_no.clone(),
     );
     let digital = UploadStatusIndex::default();
+    let empty_fixes = MultiValueIndex::new();
     let mut reconciler = SalesCouponReconciler::new(
+        &empty_fixes,
         authority,
         invoice_index,
         receipts_index,
@@ -480,6 +493,99 @@ fn output_columns() -> Vec<Column> {
             ty: ColumnType::Text,
         },
     ]
+}
+
+// ---------------------------------------------------------------------------
+// 10.6 节：可选参考号修正表读取（按匹配单据号精确查找，绝对正确，文件缺失或为空时跳过）。
+// ---------------------------------------------------------------------------
+
+fn load_reference_fixes(input_dir: &Path) -> Result<MultiValueIndex, ProcessError> {
+    let Some(path) = find_optional_csv_file(input_dir, REFERENCE_FIX_STEM)? else {
+        return Ok(MultiValueIndex::new());
+    };
+    let file = path.file_name().unwrap().to_string_lossy().into_owned();
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|error| ProcessError::Read(format!("读取 {file} 失败：{error}")))?;
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    if text.trim().is_empty() {
+        return Ok(MultiValueIndex::new());
+    }
+
+    let mut rows = parse_csv_rows(text)
+        .into_iter()
+        .filter(|row| row.iter().any(|cell| !cell.trim().is_empty()));
+    let Some(header_row) = rows.next() else {
+        return Ok(MultiValueIndex::new());
+    };
+    let header: Vec<String> = header_row.iter().map(|c| c.trim().to_string()).collect();
+    let [key_col, ref_col] =
+        required_columns(&header, ["匹配参考号", "参考号"]).map_err(|detail| {
+            ProcessError::Structure {
+                file,
+                sheet: String::new(),
+                detail: format!("第1行表头：{detail}"),
+            }
+        })?;
+    let key_idx = (key_col - 1) as usize;
+    let ref_idx = (ref_col - 1) as usize;
+
+    let mut index = MultiValueIndex::new();
+    for row in rows {
+        let key = row.get(key_idx).map_or("", |s| s.trim());
+        let reference = row.get(ref_idx).map_or("", |s| s.trim());
+        if !key.is_empty() && !reference.is_empty() {
+            index.insert(key, reference);
+        }
+    }
+    Ok(index)
+}
+
+/// 轻量 RFC-4180 CSV 解析：支持 `\r\n`/`\n`、双引号字段与 `""` 转义。
+fn parse_csv_rows(content: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut chars = content.chars().peekable();
+    let mut in_quotes = false;
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' if field.is_empty() => in_quotes = true,
+            ',' => {
+                row.push(std::mem::take(&mut field));
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            '\n' => {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            _ => field.push(ch),
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
 }
 
 // ---------------------------------------------------------------------------
@@ -1989,7 +2095,9 @@ mod tests {
         let appliance_indices = UploadStatusIndex::new(app_ref, app_inv);
         let digital_indices = UploadStatusIndex::new(dig_ref, dig_inv);
 
+        let empty_fixes = MultiValueIndex::new();
         let mut reconciler = SalesCouponReconciler::new(
+            &empty_fixes,
             &authority,
             &invoices,
             &receipts,
@@ -2086,5 +2194,95 @@ mod tests {
         let stats = reconciler.stats();
         assert_eq!(stats.hits(), [1, 2, 1, 1]); // Stage1: 1, Stage2: 2, Stage3: 1, Stage4: 1
         assert_eq!(stats.ambiguous(), [0, 0, 0, 0]);
+    }
+
+    /// §10.6：参考号修正表为最高优先级，绕过银联权威集并覆盖空/错误摘要，补全的参考号参与已上传状态匹配。
+    #[test]
+    fn reference_fix_table_overrides_summary_bypasses_authority_and_feeds_upload_match() {
+        let dir = unique_temp_path("coupons-ref-fixes");
+        std::fs::create_dir_all(&dir).unwrap();
+        // UTF-8 BOM + CRLF + 空行/空值行 + 重复同值行 + 冲突键
+        std::fs::write(
+            dir.join("参考号修正.csv"),
+            "\u{feff}单据号,单据日期,参考号,匹配参考号\r\n\
+             收款ZFEG000008,8月2日,19068987590N,260802ZFEG000008\r\n\
+             收款ZFEG000042,3月19日,16658845684N,260319ZFEG000042\r\n\
+             收款ZFEG000042,3月19日,16658845684N,260319ZFEG000042\r\n\
+             收款ZFEG000099,3月19日,,260319ZFEG000099\r\n\
+             收款ZFEG000098,3月19日,11111111111N,260319ZFEG000098\r\n\
+             收款ZFEG000098,3月19日,22222222222N,260319ZFEG000098\r\n\r\n",
+        )
+        .unwrap();
+
+        let fixes = load_reference_fixes(&dir).unwrap();
+        let authority = authority_of(&["33333333333N"]);
+        let empty = MultiValueIndex::new();
+        let mut app_ref = MultiValueIndex::new();
+        app_ref.insert("19068987590N", "已回款");
+        app_ref.insert("16658845684N", "待审核");
+        let appliance = UploadStatusIndex::new(app_ref, MultiValueIndex::new());
+        let digital = UploadStatusIndex::default();
+
+        let mut reconciler =
+            SalesCouponReconciler::new(&fixes, &authority, &empty, &empty, &appliance, &digital);
+        let d1 = Value::Date(chrono::NaiveDate::from_ymd_opt(2026, 8, 2).unwrap());
+        let d2 = Value::Date(chrono::NaiveDate::from_ymd_opt(2026, 3, 19).unwrap());
+        let record = |doc_no: &str, doc_date: Value, summary: &str| CouponRecord {
+            doc_no: doc_no.into(),
+            doc_date,
+            product_name: "商品".into(),
+            brand: "海尔".into(),
+            finance_category: "厨卫".into(),
+            subsidy: Decimal::new(100, 0),
+            summary: summary.into(),
+        };
+
+        // 覆盖录错摘要且不在银联权威集 → 直接采用并命中已上传“已回款”
+        let r1 = reconciler.reconcile_record(record("收款ZFEG000008", d1, "19038987590N"));
+        assert_eq!(r1.values[7], Value::Text("19068987590N".into()));
+        assert_eq!(r1.values[10], Value::Text("已回款".into()));
+
+        // 覆盖空摘要（重复同值自动去重）→ 直接采用并命中已上传“待审核”
+        let r2 = reconciler.reconcile_record(record("收款ZFEG000042", d2.clone(), ""));
+        assert_eq!(r2.values[7], Value::Text("16658845684N".into()));
+        assert_eq!(r2.values[10], Value::Text("待审核".into()));
+
+        // 修正表该行参考号为空 → 跳过修正，回退摘要提取
+        let r3 = reconciler.reconcile_record(record("收款ZFEG000099", d2.clone(), "33333333333N"));
+        assert_eq!(r3.values[7], Value::Text("33333333333N".into()));
+
+        // 修正表同键冲突 → 留空并计入参考号歧义，不回退摘要
+        let r4 = reconciler.reconcile_record(record("收款ZFEG000098", d2, "33333333333N"));
+        assert_eq!(r4.values[7], Value::Empty);
+        assert_eq!(
+            reconciler.stats().ambiguous_count(AmbiguityKind::Reference),
+            1
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reference_fix_table_skips_when_absent_or_empty_and_errors_on_missing_columns() {
+        let dir = unique_temp_path("coupons-ref-fixes-edge");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 文件不存在：跳过
+        assert_eq!(load_reference_fixes(&dir).unwrap(), MultiValueIndex::new());
+
+        // 空文件：跳过
+        std::fs::write(dir.join("参考号修正.csv"), "\u{feff}   \r\n").unwrap();
+        assert_eq!(load_reference_fixes(&dir).unwrap(), MultiValueIndex::new());
+
+        // 仅表头：跳过
+        std::fs::write(dir.join("参考号修正.csv"), "单据号,参考号,匹配参考号\n").unwrap();
+        assert_eq!(load_reference_fixes(&dir).unwrap(), MultiValueIndex::new());
+
+        // 缺必需列：结构异常
+        std::fs::write(dir.join("参考号修正.csv"), "单据号,参考号\nA,123\n").unwrap();
+        let err = load_reference_fixes(&dir).unwrap_err();
+        assert!(matches!(err, ProcessError::Structure { .. }), "{err}");
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

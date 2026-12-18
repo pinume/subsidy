@@ -88,6 +88,44 @@ pub(crate) fn find_excel_file(dir: &Path, stem: &str) -> Result<PathBuf, Process
         })
 }
 
+/// 在输入目录直接查找可选 CSV 文件（不区分 `.csv` 扩展名大小写）；不存在时返回 `Ok(None)`，
+/// 存在同主名大小写重复文件时返回结构异常。
+pub(crate) fn find_optional_csv_file(
+    dir: &Path,
+    stem: &str,
+) -> Result<Option<PathBuf>, ProcessError> {
+    let mut matches: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        #[cfg(test)]
+        super::publisher::fault("directory-entry")?;
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("~$") || !path.is_file() {
+            continue;
+        }
+        let Some((file_stem, ext)) = name.rsplit_once('.') else {
+            continue;
+        };
+        if file_stem == stem && ext.eq_ignore_ascii_case("csv") {
+            matches.push((name.to_string(), path));
+        }
+    }
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
+    if matches.len() > 1 {
+        return Err(ProcessError::Structure {
+            file: matches[1].0.clone(),
+            sheet: String::new(),
+            detail: format!(
+                "存在同主名同格式的大小写重复文件：{} 与 {}",
+                matches[0].0, matches[1].0
+            ),
+        });
+    }
+    Ok(matches.into_iter().next().map(|(_, path)| path))
+}
+
 struct ExcelEntry {
     stem: String,
     is_xlsx: bool,
@@ -410,6 +448,26 @@ mod tests {
         assert!(resolve_input_dir(input.to_str().unwrap()).is_err());
         assert!(resolve_input_dir(base.join("国补明细").to_str().unwrap()).is_err());
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn optional_csv_discovery_handles_absent_uppercase_and_duplicate_case() {
+        let dir = scratch_dir("optional-csv");
+        assert_eq!(find_optional_csv_file(&dir, "参考号修正").unwrap(), None);
+
+        std::fs::write(dir.join("参考号修正.CSV"), b"a,b\n").unwrap();
+        assert_eq!(
+            find_optional_csv_file(&dir, "参考号修正").unwrap(),
+            Some(dir.join("参考号修正.CSV"))
+        );
+
+        #[cfg(unix)]
+        {
+            std::fs::write(dir.join("参考号修正.csv"), b"a,b\n").unwrap();
+            let error = find_optional_csv_file(&dir, "参考号修正").unwrap_err();
+            assert!(matches!(error, ProcessError::Structure { .. }), "{error}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -23,7 +23,7 @@
 
 ## 规则所有者
 
-- 单据号提取、补零、歧义 → `MatchDocNo` (`src/utils/doc_no.rs`)
+- 单据号提取与歧义 → `MatchDocNo` (`src/utils/doc_no.rs`)
 - 品牌、财务大类归并 → `ProductIdentity` (`src/utils/product.rs`)
 - 金额舍入（逢五进一）→ `round_cents` (`src/utils/numbers.rs`)
 - 重复导出取 `更新时间` 最新 → `latest_by_key` (`src/utils/latest.rs`)，清洗与报表共用
@@ -36,7 +36,7 @@
 - 回款源表读取（文件选择、`汇总`排除、表头定位与去空白）→ `RefundJob::for_each_batch_sheet` / `BatchSheet` (`src/jobs/refund.rs`)，回款清洗与台账共用
 - 回款源字段同义词 → `RefundJob::source_synonyms` (`src/jobs/refund.rs`)，按输出字段名查询，家电台账复用
 - 银联权威参考号 → `unionpay::authority_references`；收款单备注索引 → `receipts::remark_index`
-- 销售用券备注级联、匹配统计 → `SalesCouponReconciler` (`src/jobs/coupons.rs`)
+- 销售用券参考号修正、备注级联、匹配统计 → `SalesCouponReconciler` (`src/jobs/coupons.rs`)
 - 清洗中间表与索引的按需加载、缓存 → `PipelineContext` (`src/jobs/context.rs`)，索引构建由各业务模块负责；整表共享使用 `Job::run_shared`
 - 财务统筹最终匹配 → `TransactionReconciler` (`src/reporting/reconciler.rs`)
 - 报表业务键冲突与告警 → `UniqueIndex` (`src/reporting/unique_index.rs`)

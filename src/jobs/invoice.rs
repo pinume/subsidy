@@ -398,11 +398,11 @@ impl Job for InvoiceJob {
     }
 }
 
-/// 第10.10节蓝票取号规则，清洗（销售用券`数电发票号码`）与财务统筹表（发票号回退）共用：
-/// 只在蓝票中取号；同一`匹配单据号`有开票完成的蓝票时只保留这些号码（红冲后重开取新票），
-/// 否则保留全部蓝票号码。开票类型与状态去除首尾空白后比较。多个候选由调用方判为歧义。
+/// 第10.10节有效蓝票取号规则，清洗（销售用券`数电发票号码`）与财务统筹表（发票号回退）共用：
+/// 仅纳入`开票类型=蓝票`且`开票状态=开票完成`、且`匹配单据号`与`数电发票号码`均非空的记录；
+/// 开票类型与状态去除首尾空白后比较。多个不同候选由调用方判为歧义留空。
 #[derive(Debug, Default)]
-pub(crate) struct BlueInvoiceCandidates(HashMap<String, (Vec<String>, Vec<String>)>);
+pub(crate) struct BlueInvoiceCandidates(HashMap<String, Vec<String>>);
 
 impl BlueInvoiceCandidates {
     pub(crate) fn add(
@@ -412,23 +412,19 @@ impl BlueInvoiceCandidates {
         status: &str,
         invoice_no: &str,
     ) {
-        if document.is_empty() || invoice_no.is_empty() || invoice_type.trim() != "蓝票" {
+        if document.is_empty()
+            || invoice_no.is_empty()
+            || invoice_type.trim() != "蓝票"
+            || status.trim() != "开票完成"
+        {
             return;
         }
-        let (all, completed) = self.0.entry(document.to_string()).or_default();
-        push_distinct(all, invoice_no);
-        if status.trim() == "开票完成" {
-            push_distinct(completed, invoice_no);
-        }
+        push_distinct(self.0.entry(document.to_string()).or_default(), invoice_no);
     }
 
-    fn preferred((all, completed): &(Vec<String>, Vec<String>)) -> &[String] {
-        if completed.is_empty() { all } else { completed }
-    }
-
-    /// 该`匹配单据号`唯一的候选号码；无候选或多个候选（歧义）时为`None`，不任选。
+    /// 该`匹配单据号`唯一的有效蓝票号码；无候选或多个候选（歧义）时为`None`，不任选。
     pub(crate) fn unique(&self, document: &str) -> Option<&str> {
-        match self.0.get(document).map(Self::preferred) {
+        match self.0.get(document).map(Vec::as_slice) {
             Some([only]) => Some(only.as_str()),
             _ => None,
         }
@@ -437,9 +433,9 @@ impl BlueInvoiceCandidates {
     /// `匹配单据号 → 候选号码`索引，歧义由`MultiValueIndex`判定并计数。
     pub(crate) fn into_index(self) -> MultiValueIndex {
         let mut index = MultiValueIndex::new();
-        for (document, candidates) in &self.0 {
-            for invoice_no in Self::preferred(candidates) {
-                index.insert(document.clone(), invoice_no.clone());
+        for (document, candidates) in self.0 {
+            for invoice_no in candidates {
+                index.insert(document.clone(), invoice_no);
             }
         }
         index
@@ -733,9 +729,9 @@ mod tests {
         ]
     }
 
-    /// 第10.10节：同一匹配单据号只在蓝票中取号，开票完成的蓝票优先；不任选。
+    /// 第10.10节：同一匹配单据号仅匹配有效蓝票（蓝票且开票完成），对应多个不同发票号判歧义留空。
     #[test]
-    fn document_index_prefers_unique_completed_blue_invoice() {
+    fn document_index_matches_unique_completed_blue_invoice_only() {
         let dir = unique_temp_path("invoice-document-index");
         std::fs::create_dir_all(&dir).unwrap();
         let row = |remark, invoice_type, status, invoice_no| {
@@ -748,7 +744,7 @@ mod tests {
             &dir.join("发票_20260914.xlsx"),
             "发票_20260914",
             &[
-                // 红冲后重开：取开票完成的那张。
+                // 红冲后重开：仅取开票完成的那张蓝票。
                 row(
                     "销售日期2026-08-29 单据号ZFFX000001",
                     "蓝票",
@@ -761,14 +757,14 @@ mod tests {
                     "开票完成",
                     "OK1",
                 ),
-                // 没有开票完成时，唯一的蓝票可用。
+                // 仅开票失败蓝票：不参与匹配。
                 row(
                     "销售日期2026-08-29 单据号ZFFX000002",
                     "蓝票",
                     "开票失败",
                     "FAIL2",
                 ),
-                // 两张开票完成：歧义。
+                // 两张不同开票完成蓝票：歧义留空。
                 row(
                     "销售日期2026-08-29 单据号ZFFX000003",
                     "蓝票",
@@ -781,20 +777,14 @@ mod tests {
                     "开票完成",
                     "OK3B",
                 ),
-                // 无开票完成且多张蓝票：歧义，不退回任选。
+                // 仅已红冲蓝票：不参与匹配。
                 row(
                     "销售日期2026-08-29 单据号ZFFX000004",
                     "蓝票",
                     "已红冲",
                     "RED4A",
                 ),
-                row(
-                    "销售日期2026-08-29 单据号ZFFX000004",
-                    "蓝票",
-                    "已红冲",
-                    "RED4B",
-                ),
-                // 红票不参与取号。
+                // 红票不参与取号，且已红冲蓝票也不再兜底。
                 row(
                     "销售日期2026-08-29 单据号ZFFX000005",
                     "红票",
@@ -812,16 +802,10 @@ mod tests {
         let index = document_index(&load_records(&dir).unwrap());
         let resolve = |doc: &str| index.resolve(Some(&format!("260829{doc}")));
         assert_eq!(resolve("ZFFX000001"), PriorityOutcome::Unique("OK1".into()));
-        assert_eq!(
-            resolve("ZFFX000002"),
-            PriorityOutcome::Unique("FAIL2".into())
-        );
+        assert_eq!(resolve("ZFFX000002"), PriorityOutcome::NoHit);
         assert_eq!(resolve("ZFFX000003"), PriorityOutcome::Ambiguous);
-        assert_eq!(resolve("ZFFX000004"), PriorityOutcome::Ambiguous);
-        assert_eq!(
-            resolve("ZFFX000005"),
-            PriorityOutcome::Unique("BLUE5".into())
-        );
+        assert_eq!(resolve("ZFFX000004"), PriorityOutcome::NoHit);
+        assert_eq!(resolve("ZFFX000005"), PriorityOutcome::NoHit);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -861,36 +845,19 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// 第3.4节：非 10 位单据号不再删零纠错，统一留空。
     #[test]
-    fn interleaved_padding_is_corrected_without_relaxing_invoice_guards() {
-        let dir = unique_temp_path("invoice-interleaved-padding");
+    fn non_ten_char_document_numbers_are_left_blank() {
+        let dir = unique_temp_path("invoice-non-ten-char-docs");
         std::fs::create_dir_all(&dir).unwrap();
         let cases = [
-            (
-                "销售日期:2026-01-03 单据号:收款ZHA40000013",
-                Some("260103ZHA4000013"),
-            ),
-            (
-                "销售日期:2026-05-31 单据号:收款ZH700000103",
-                Some("260531ZH70000103"),
-            ),
-            (
-                "销售日期:2026-05-31 单据号:收款ZH700000102",
-                Some("260531ZH70000102"),
-            ),
-            (
-                "销售日期:2026-05-31 单据号:收款ZH700000101",
-                Some("260531ZH70000101"),
-            ),
-            ("销售日期:2026-05-31 单据号:收款ZH712345678", None),
-            ("销售日期:2026-05-31 单据号:收款ZH7000023", None),
-            ("单据号收款：ZH700000103", None),
-            (
-                "销售日期:2026-05-31 单据号收款：ZH700000103 单据号:ZH700000102",
-                None,
-            ),
+            "销售日期:2026-01-03 单据号:收款ZHA40000013",
+            "销售日期:2026-05-31 单据号:收款ZH700000103",
+            "销售日期:2026-05-31 单据号:收款ZH712345678",
+            "销售日期:2026-05-31 单据号:收款ZH7000023",
+            "单据号收款：ZH70000103",
         ];
-        for (remark, expected) in cases {
+        for remark in cases {
             write_invoice_workbook(
                 &dir.join("发票_20260914.xlsx"),
                 "发票_20260914",
@@ -903,11 +870,7 @@ mod tests {
                 )],
             );
             let table = InvoiceJob.run(&dir).unwrap();
-            assert_eq!(
-                table.rows[0].values[7],
-                expected.map_or(Value::Empty, |value| Value::Text(value.into())),
-                "{remark}"
-            );
+            assert_eq!(table.rows[0].values[7], Value::Empty, "{remark}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
