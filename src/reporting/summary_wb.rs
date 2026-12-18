@@ -487,6 +487,13 @@ fn build_category_brand_sheet(
             write_brand_cells(ws, row_idx, cells, &s.money, &s.int_count, &s.text_right)?;
             row_idx += 1;
         }
+        // 空财务大类只有未匹配行，不再加一行与它相同的总计。
+        if cat.is_empty() {
+            if row_idx > start_row + 1 {
+                ws.merge_range(start_row, 0, row_idx - 1, 0, cat, &s.text_center)?;
+            }
+            continue;
+        }
         finish_brand_cells(&mut category);
         ws.set_row_height(row_idx, 22.0)?;
         ws.write_string_with_format(row_idx, 0, cat, &s.text_center)?;
@@ -869,7 +876,6 @@ mod status_tests {
             names,
             [
                 "",
-                "总计",
                 "NoneState",
                 "Uploaded",
                 "Zero",
@@ -882,26 +888,26 @@ mod status_tests {
             ]
         );
         assert_eq!(
-            brands.get_value((15, 0)),
+            brands.get_value((14, 0)),
             Some(&Data::String("总计".into()))
         );
-        assert_eq!(brands.get_value((15, 2)), Some(&Data::Float(9.0)));
-        assert_eq!(brands.get_value((15, 3)), Some(&Data::Float(11.0)));
-        assert_eq!(brands.get_value((15, 4)), Some(&Data::Float(-1.0)));
-        assert_eq!(brands.get_value((15, 5)), Some(&Data::Float(1.0)));
+        assert_eq!(brands.get_value((14, 2)), Some(&Data::Float(9.0)));
+        assert_eq!(brands.get_value((14, 3)), Some(&Data::Float(11.0)));
+        assert_eq!(brands.get_value((14, 4)), Some(&Data::Float(-1.0)));
+        assert_eq!(brands.get_value((14, 5)), Some(&Data::Float(1.0)));
         for col in 6..10 {
-            assert_eq!(brands.get_value((15, col)), Some(&Data::Empty));
+            assert_eq!(brands.get_value((14, col)), Some(&Data::Empty));
         }
         // A 大类总计：国补发生额 14 万 / 12，未上传 4 万 / 2。
-        assert_eq!(brands.get_value((12, 1)), Some(&Data::String("总计".into())));
-        assert_eq!(brands.get_value((12, 2)), Some(&Data::Float(14.0)));
-        assert_eq!(brands.get_value((12, 3)), Some(&Data::Float(12.0)));
-        assert_eq!(brands.get_value((12, 4)), Some(&Data::Float(4.0)));
-        assert_eq!(brands.get_value((12, 5)), Some(&Data::Float(2.0)));
-        assert_eq!(brands.get_value((7, 0)), Some(&Data::String("A".into())));
-        assert_eq!(brands.get_value((13, 0)), Some(&Data::String("Z".into())));
-        // 空大类、其总计、NoneState、Zero：数值留空。
-        for row in [5, 6, 7, 9] {
+        assert_eq!(brands.get_value((11, 1)), Some(&Data::String("总计".into())));
+        assert_eq!(brands.get_value((11, 2)), Some(&Data::Float(14.0)));
+        assert_eq!(brands.get_value((11, 3)), Some(&Data::Float(12.0)));
+        assert_eq!(brands.get_value((11, 4)), Some(&Data::Float(4.0)));
+        assert_eq!(brands.get_value((11, 5)), Some(&Data::Float(2.0)));
+        assert_eq!(brands.get_value((6, 0)), Some(&Data::String("A".into())));
+        assert_eq!(brands.get_value((12, 0)), Some(&Data::String("Z".into())));
+        // 空大类、NoneState、Zero：数值留空。空大类不加总计。
+        for row in [5, 6, 8] {
             for col in 2..10 {
                 assert_eq!(
                     brands.get_value((row, col)),
@@ -911,13 +917,13 @@ mod status_tests {
             }
         }
         // Uploaded：国补发生额=10万/10，未上传及今日/本月留空。
-        assert_eq!(brands.get_value((8, 2)), Some(&Data::Float(10.0)));
-        assert_eq!(brands.get_value((8, 3)), Some(&Data::Float(10.0)));
+        assert_eq!(brands.get_value((7, 2)), Some(&Data::Float(10.0)));
+        assert_eq!(brands.get_value((7, 3)), Some(&Data::Float(10.0)));
         for col in 4..10 {
-            assert_eq!(brands.get_value((8, col)), Some(&Data::Empty));
+            assert_eq!(brands.get_value((7, col)), Some(&Data::Empty));
         }
         // ZeroAmount、ZeroQty、Negative：国补发生额与未上传一致（万元），今日/本月留空。
-        for (row, amount, quantity) in [(10, 0.0, 2.0), (11, 4.0, 0.0), (13, -5.0, -1.0)] {
+        for (row, amount, quantity) in [(9, 0.0, 2.0), (10, 4.0, 0.0), (12, -5.0, -1.0)] {
             assert_eq!(brands.get_value((row, 2)), Some(&Data::Float(amount)));
             assert_eq!(brands.get_value((row, 3)), Some(&Data::Float(quantity)));
             assert_eq!(brands.get_value((row, 4)), Some(&Data::Float(amount)));
@@ -928,10 +934,10 @@ mod status_tests {
         }
         {
             let xml = zip_entry(&path, "xl/worksheets/sheet2.xml");
-            assert!(xml.contains("<mergeCell ref=\"A6:A7\"/>"));
-            assert!(xml.contains("<mergeCell ref=\"A8:A13\"/>"));
-            assert!(xml.contains("<mergeCell ref=\"A14:A15\"/>"));
-            assert!(xml.contains("<mergeCell ref=\"A16:B16\"/>"));
+            assert!(!xml.contains("<mergeCell ref=\"A6:A7\"/>"));
+            assert!(xml.contains("<mergeCell ref=\"A7:A12\"/>"));
+            assert!(xml.contains("<mergeCell ref=\"A13:A14\"/>"));
+            assert!(xml.contains("<mergeCell ref=\"A15:B15\"/>"));
         }
 
         // 报表规则第4.6节：国补发生情况读取生成的 XLSX 验证结构与金额落位；

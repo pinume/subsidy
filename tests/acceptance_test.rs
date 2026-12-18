@@ -170,10 +170,14 @@ fn real_dataset_invariants() {
             Some(&Data::String("金额（万元）".into()))
         );
     }
-    // 非数码大类在品牌行后附总计，等于这些行已显示的金额与数量。数码不附总计。末行合计品牌行与数码行，不把各大类总计再加一遍。
+    // 有名称的非数码大类在品牌行后附总计，等于这些行已显示的金额与数量。数码与空财务大类不附总计。末行合计品牌行与数码行，不把各大类总计再加一遍。
     let num = |cell: &Data| match cell {
         Data::Empty => 0.0,
         other => other.as_f64().unwrap(),
+    };
+    let named = |cell: &Data| match cell {
+        Data::String(text) if !text.is_empty() => true,
+        _ => false,
     };
     let mut digital_rows = 0usize;
     let data_rows: Vec<_> = r_cat.rows().skip(5).collect();
@@ -182,6 +186,7 @@ fn real_dataset_invariants() {
     assert!(last[1].is_empty());
     let mut block_sums = [0.0f64; 8];
     let mut block_brands = 0usize;
+    let mut block_unnamed = false;
     let mut grand_sums = [0.0f64; 8];
     for row in body {
         if row[0] == Data::String("数码".into()) && row[1].is_empty() {
@@ -197,7 +202,22 @@ fn real_dataset_invariants() {
             }
             block_sums = [0.0; 8];
             block_brands = 0;
+            block_unnamed = false;
+        } else if named(&row[0]) && block_brands > 0 {
+            assert!(block_unnamed, "大类缺少总计");
+            block_sums = [0.0; 8];
+            block_brands = 1;
+            block_unnamed = false;
+            for (idx, slot) in block_sums.iter_mut().enumerate() {
+                *slot += num(&row[2 + idx]);
+            }
+            for (idx, slot) in grand_sums.iter_mut().enumerate() {
+                *slot += num(&row[2 + idx]);
+            }
         } else {
+            if block_brands == 0 {
+                block_unnamed = !named(&row[0]);
+            }
             block_brands += 1;
             for (idx, slot) in block_sums.iter_mut().enumerate() {
                 *slot += num(&row[2 + idx]);
@@ -207,7 +227,9 @@ fn real_dataset_invariants() {
             }
         }
     }
-    assert_eq!(block_brands, 0, "末尾大类缺少总计");
+    if block_brands != 0 {
+        assert!(block_unnamed, "末尾大类缺少总计");
+    }
     assert_eq!(digital_rows, 1, "品类品牌汇总应仅包含一行合并后的数码汇总");
     for (idx, expected) in grand_sums.into_iter().enumerate() {
         assert!((num(&last[2 + idx]) - expected).abs() < 0.001);
