@@ -246,6 +246,20 @@ fn add_brand_cells(grand: &mut [BrandCell; 4], row: [BrandCell; 4]) {
     }
 }
 
+fn zero_brand_cells() -> [BrandCell; 4] {
+    [BrandCell {
+        wan: Decimal::ZERO,
+        count: 0,
+        blank: true,
+    }; 4]
+}
+
+fn finish_brand_cells(cells: &mut [BrandCell; 4]) {
+    for cell in cells {
+        cell.blank = cell.wan.is_zero() && cell.count == 0;
+    }
+}
+
 fn write_tip_row(sheet: &mut ReportSheetBuilder<'_>) -> Result<(), ReportError> {
     let row = sheet.cur_row;
     sheet.ws.set_row_height(row, 22.0)?;
@@ -442,11 +456,7 @@ fn build_category_brand_sheet(
 
     let ws = &mut *sheet.ws;
     let mut row_idx = sheet.cur_row;
-    let mut grand = [BrandCell {
-        wan: Decimal::ZERO,
-        count: 0,
-        blank: true,
-    }; 4];
+    let mut grand = zero_brand_cells();
     for group in summary.categories() {
         let cat = group.category();
         if cat == "数码" {
@@ -466,8 +476,10 @@ fn build_category_brand_sheet(
             continue;
         }
         let start_row = row_idx;
+        let mut category = zero_brand_cells();
         for brand in group.brands() {
             let cells = brand_columns(brand.statuses());
+            add_brand_cells(&mut category, cells);
             add_brand_cells(&mut grand, cells);
             ws.set_row_height(row_idx, 22.0)?;
             ws.write_string_with_format(row_idx, 0, cat, &s.text_center)?;
@@ -475,13 +487,25 @@ fn build_category_brand_sheet(
             write_brand_cells(ws, row_idx, cells, &s.money, &s.int_count, &s.text_right)?;
             row_idx += 1;
         }
-        if row_idx > start_row + 1 {
-            ws.merge_range(start_row, 0, row_idx - 1, 0, cat, &s.text_center)?;
+        finish_brand_cells(&mut category);
+        ws.set_row_height(row_idx, 22.0)?;
+        ws.write_string_with_format(row_idx, 0, cat, &s.text_center)?;
+        ws.write_string_with_format(row_idx, 1, "总计", &s.tip_row)?;
+        write_brand_cells(
+            ws,
+            row_idx,
+            category,
+            &s.subtotal_money,
+            &s.subtotal_int_count,
+            &s.subtotal_text_right,
+        )?;
+        let end_row = row_idx;
+        row_idx += 1;
+        if end_row > start_row {
+            ws.merge_range(start_row, 0, end_row, 0, cat, &s.text_center)?;
         }
     }
-    for cell in &mut grand {
-        cell.blank = cell.wan.is_zero() && cell.count == 0;
-    }
+    finish_brand_cells(&mut grand);
     ws.set_row_height(row_idx, 22.0)?;
     ws.merge_range(row_idx, 0, row_idx, 1, "总计", &s.subtotal_text_center)?;
     write_brand_cells(
@@ -767,13 +791,23 @@ mod status_tests {
             .collect();
         assert_eq!(
             names,
-            ["博世", "海信", "海尔", "创维", "华为（终端）", "海信", ""]
+            [
+                "博世",
+                "海信",
+                "海尔",
+                "总计",
+                "创维",
+                "华为（终端）",
+                "海信",
+                "总计",
+                ""
+            ]
         );
         assert_eq!(
-            brands.get_value((11, 0)),
+            brands.get_value((13, 0)),
             Some(&Data::String("总计".into()))
         );
-        for row in 5..12 {
+        for row in 5..14 {
             for col in 2..10 {
                 assert_eq!(brands.get_value((row, col)), Some(&Data::Empty));
             }
@@ -781,7 +815,7 @@ mod status_tests {
         {
             let xml = zip_entry(&path, "xl/worksheets/sheet2.xml");
             for merge in [
-                "A1:J1", "A2:J2", "C4:D4", "E4:F4", "G4:H4", "I4:J4", "A6:A8", "A9:A11", "A12:B12",
+                "A1:J1", "A2:J2", "C4:D4", "E4:F4", "G4:H4", "I4:J4", "A6:A9", "A10:A13", "A14:B14",
             ] {
                 assert!(
                     xml.contains(&format!("<mergeCell ref=\"{merge}\"/>")),
@@ -835,30 +869,39 @@ mod status_tests {
             names,
             [
                 "",
+                "总计",
                 "NoneState",
                 "Uploaded",
                 "Zero",
                 "ZeroAmount",
                 "ZeroQty",
+                "总计",
                 "Negative",
+                "总计",
                 ""
             ]
         );
         assert_eq!(
-            brands.get_value((12, 0)),
+            brands.get_value((15, 0)),
             Some(&Data::String("总计".into()))
         );
-        assert_eq!(brands.get_value((12, 2)), Some(&Data::Float(9.0)));
-        assert_eq!(brands.get_value((12, 3)), Some(&Data::Float(11.0)));
-        assert_eq!(brands.get_value((12, 4)), Some(&Data::Float(-1.0)));
-        assert_eq!(brands.get_value((12, 5)), Some(&Data::Float(1.0)));
+        assert_eq!(brands.get_value((15, 2)), Some(&Data::Float(9.0)));
+        assert_eq!(brands.get_value((15, 3)), Some(&Data::Float(11.0)));
+        assert_eq!(brands.get_value((15, 4)), Some(&Data::Float(-1.0)));
+        assert_eq!(brands.get_value((15, 5)), Some(&Data::Float(1.0)));
         for col in 6..10 {
-            assert_eq!(brands.get_value((12, col)), Some(&Data::Empty));
+            assert_eq!(brands.get_value((15, col)), Some(&Data::Empty));
         }
-        assert_eq!(brands.get_value((6, 0)), Some(&Data::String("A".into())));
-        assert_eq!(brands.get_value((11, 0)), Some(&Data::String("Z".into())));
-        // 空大类、NoneState、Zero：数值留空。
-        for row in [5, 6, 8] {
+        // A 大类总计：国补发生额 14 万 / 12，未上传 4 万 / 2。
+        assert_eq!(brands.get_value((12, 1)), Some(&Data::String("总计".into())));
+        assert_eq!(brands.get_value((12, 2)), Some(&Data::Float(14.0)));
+        assert_eq!(brands.get_value((12, 3)), Some(&Data::Float(12.0)));
+        assert_eq!(brands.get_value((12, 4)), Some(&Data::Float(4.0)));
+        assert_eq!(brands.get_value((12, 5)), Some(&Data::Float(2.0)));
+        assert_eq!(brands.get_value((7, 0)), Some(&Data::String("A".into())));
+        assert_eq!(brands.get_value((13, 0)), Some(&Data::String("Z".into())));
+        // 空大类、其总计、NoneState、Zero：数值留空。
+        for row in [5, 6, 7, 9] {
             for col in 2..10 {
                 assert_eq!(
                     brands.get_value((row, col)),
@@ -868,13 +911,13 @@ mod status_tests {
             }
         }
         // Uploaded：国补发生额=10万/10，未上传及今日/本月留空。
-        assert_eq!(brands.get_value((7, 2)), Some(&Data::Float(10.0)));
-        assert_eq!(brands.get_value((7, 3)), Some(&Data::Float(10.0)));
+        assert_eq!(brands.get_value((8, 2)), Some(&Data::Float(10.0)));
+        assert_eq!(brands.get_value((8, 3)), Some(&Data::Float(10.0)));
         for col in 4..10 {
-            assert_eq!(brands.get_value((7, col)), Some(&Data::Empty));
+            assert_eq!(brands.get_value((8, col)), Some(&Data::Empty));
         }
         // ZeroAmount、ZeroQty、Negative：国补发生额与未上传一致（万元），今日/本月留空。
-        for (row, amount, quantity) in [(9, 0.0, 2.0), (10, 4.0, 0.0), (11, -5.0, -1.0)] {
+        for (row, amount, quantity) in [(10, 0.0, 2.0), (11, 4.0, 0.0), (13, -5.0, -1.0)] {
             assert_eq!(brands.get_value((row, 2)), Some(&Data::Float(amount)));
             assert_eq!(brands.get_value((row, 3)), Some(&Data::Float(quantity)));
             assert_eq!(brands.get_value((row, 4)), Some(&Data::Float(amount)));
@@ -885,8 +928,10 @@ mod status_tests {
         }
         {
             let xml = zip_entry(&path, "xl/worksheets/sheet2.xml");
-            assert!(xml.contains("<mergeCell ref=\"A7:A11\"/>"));
-            assert!(xml.contains("<mergeCell ref=\"A13:B13\"/>"));
+            assert!(xml.contains("<mergeCell ref=\"A6:A7\"/>"));
+            assert!(xml.contains("<mergeCell ref=\"A8:A13\"/>"));
+            assert!(xml.contains("<mergeCell ref=\"A14:A15\"/>"));
+            assert!(xml.contains("<mergeCell ref=\"A16:B16\"/>"));
         }
 
         // 报表规则第4.6节：国补发生情况读取生成的 XLSX 验证结构与金额落位；
@@ -1241,9 +1286,12 @@ mod status_tests {
             assert_eq!(sheet.get_value((row, 2)), Some(&Data::Float(0.01)));
             assert_eq!(sheet.get_value((row, 4)), Some(&Data::Float(0.01)));
         }
-        assert_eq!(sheet.get_value((7, 0)), Some(&Data::String("总计".into())));
+        assert_eq!(sheet.get_value((7, 1)), Some(&Data::String("总计".into())));
         assert_eq!(sheet.get_value((7, 2)), Some(&Data::Float(0.02)));
         assert_eq!(sheet.get_value((7, 4)), Some(&Data::Float(0.02)));
+        assert_eq!(sheet.get_value((8, 0)), Some(&Data::String("总计".into())));
+        assert_eq!(sheet.get_value((8, 2)), Some(&Data::Float(0.02)));
+        assert_eq!(sheet.get_value((8, 4)), Some(&Data::Float(0.02)));
     }
 
     #[test]
@@ -1413,11 +1461,13 @@ mod status_tests {
         assert_eq!(sheet.get_value((5, 7)), Some(&Data::Float(1.0)));
         assert_eq!(sheet.get_value((5, 8)), Some(&Data::Float(0.08)));
         assert_eq!(sheet.get_value((5, 9)), Some(&Data::Float(2.0)));
-        // 末行总计与唯一品牌行相同。
-        assert_eq!(sheet.get_value((6, 0)), Some(&Data::String("总计".into())));
+        // 大类总计与唯一品牌行相同，全表总计再重复这一行。
+        assert_eq!(sheet.get_value((6, 1)), Some(&Data::String("总计".into())));
         assert_eq!(sheet.get_value((6, 2)), Some(&Data::Float(0.08)));
         assert_eq!(sheet.get_value((6, 6)), Some(&Data::Float(0.05)));
         assert_eq!(sheet.get_value((6, 8)), Some(&Data::Float(0.08)));
+        assert_eq!(sheet.get_value((7, 0)), Some(&Data::String("总计".into())));
+        assert_eq!(sheet.get_value((7, 2)), Some(&Data::Float(0.08)));
     }
 
     #[test]

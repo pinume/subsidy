@@ -170,19 +170,48 @@ fn real_dataset_invariants() {
             Some(&Data::String("金额（万元）".into()))
         );
     }
-    // 各大类不另附总计；末行是全部大类的合计。数码合并 A:B 为单行。
+    // 非数码大类在品牌行后附总计，等于这些行已显示的金额与数量。数码不附总计。末行合计品牌行与数码行，不把各大类总计再加一遍。
+    let num = |cell: &Data| match cell {
+        Data::Empty => 0.0,
+        other => other.as_f64().unwrap(),
+    };
     let mut digital_rows = 0usize;
     let data_rows: Vec<_> = r_cat.rows().skip(5).collect();
     let (last, body) = data_rows.split_last().unwrap();
     assert_eq!(last[0], Data::String("总计".into()));
     assert!(last[1].is_empty());
+    let mut block_sums = [0.0f64; 8];
+    let mut block_brands = 0usize;
+    let mut grand_sums = [0.0f64; 8];
     for row in body {
-        assert_ne!(row[1], Data::String("总计".into()));
         if row[0] == Data::String("数码".into()) && row[1].is_empty() {
+            assert_eq!(block_brands, 0, "数码前的大类缺少总计");
             digital_rows += 1;
+            for (idx, slot) in grand_sums.iter_mut().enumerate() {
+                *slot += num(&row[2 + idx]);
+            }
+        } else if row[1] == Data::String("总计".into()) {
+            assert!(block_brands > 0, "总计前没有品牌行");
+            for (idx, expected) in block_sums.into_iter().enumerate() {
+                assert!((num(&row[2 + idx]) - expected).abs() < 0.001);
+            }
+            block_sums = [0.0; 8];
+            block_brands = 0;
+        } else {
+            block_brands += 1;
+            for (idx, slot) in block_sums.iter_mut().enumerate() {
+                *slot += num(&row[2 + idx]);
+            }
+            for (idx, slot) in grand_sums.iter_mut().enumerate() {
+                *slot += num(&row[2 + idx]);
+            }
         }
     }
+    assert_eq!(block_brands, 0, "末尾大类缺少总计");
     assert_eq!(digital_rows, 1, "品类品牌汇总应仅包含一行合并后的数码汇总");
+    for (idx, expected) in grand_sums.into_iter().enumerate() {
+        assert!((num(&last[2 + idx]) - expected).abs() < 0.001);
+    }
 
     // 异常发票明细：按匹配单据号（第8列）升序，空值置后。
     let r_inv_anom = wb1.worksheet_range("异常发票明细").unwrap();
