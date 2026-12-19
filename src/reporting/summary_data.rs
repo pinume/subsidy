@@ -1789,6 +1789,7 @@ mod tests {
             duplicate_uploads: 0,
         };
         assert_eq!(metrics.duplicate_warning(), None);
+        assert_eq!(div_pct(Decimal::ONE, Decimal::ZERO), 0.0);
         let (overall, unpaid_detail) = metrics.amount_ratios();
         for (_, values) in overall.into_iter().chain(unpaid_detail) {
             assert_eq!(values, [(Decimal::ZERO, 0.0); 3]);
