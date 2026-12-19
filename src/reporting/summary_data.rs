@@ -1,9 +1,9 @@
 use super::data::{CommonInputs, SheetData, UploadSheet};
-use super::excel::parse_cell_datetime;
+use super::excel::{is_blank_cell, parse_cell_datetime};
 use super::reader::{cell_to_decimal, cell_to_string};
 use super::unique_index::UniqueIndex;
 use calamine::Data;
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Days, NaiveDate};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -288,10 +288,11 @@ impl SummaryMetrics {
     }
 }
 
-pub(crate) const SUMMARY_STATUSES: [&str; 5] = [
+pub(crate) const SUMMARY_STATUSES: [&str; 6] = [
     "国补发生额",
     "已上传",
     "未上传",
+    "昨日上传",
     "今日上传",
     "本月单月累计上传",
 ];
@@ -318,12 +319,13 @@ fn align_invoice_brand(brand: &str) -> &str {
 
 fn project_brand_metrics(
     [uploaded, unuploaded]: [(Decimal, i64); 2],
-    [today, month]: [(Decimal, i64); 2],
-) -> [(Decimal, i64); 5] {
+    [yesterday, today, month]: [(Decimal, i64); 3],
+) -> [(Decimal, i64); 6] {
     [
         (uploaded.0 + unuploaded.0, uploaded.1 + unuploaded.1),
         uploaded,
         unuploaded,
+        yesterday,
         today,
         month,
     ]
@@ -332,7 +334,7 @@ fn project_brand_metrics(
 #[derive(Default)]
 struct BrandTotals {
     sales: [(Decimal, i64); 2],
-    uploads: [(Decimal, i64); 2],
+    uploads: [(Decimal, i64); 3],
 }
 
 pub(crate) struct BrandSummary {
@@ -346,8 +348,8 @@ impl BrandSummary {
     }
 
     /// 按 `SUMMARY_STATUSES` 顺序返回（金额，数量）：
-    /// 国补发生额（已上传+未上传）、已上传、未上传、今日上传、本月单月累计上传。
-    pub fn statuses(&self) -> [(Decimal, i64); 5] {
+    /// 国补发生额（已上传+未上传）、已上传、未上传、昨日上传、今日上传、本月单月累计上传。
+    pub fn statuses(&self) -> [(Decimal, i64); 6] {
         project_brand_metrics(self.totals.sales, self.totals.uploads)
     }
 }
@@ -367,9 +369,9 @@ impl CategorySummary {
     }
 
     /// 该财务大类下所有品牌按 `SUMMARY_STATUSES` 顺序汇总的（金额，数量）。
-    pub fn totals(&self) -> [(Decimal, i64); 5] {
+    pub fn totals(&self) -> [(Decimal, i64); 6] {
         let mut sales = [(Decimal::ZERO, 0i64); 2];
-        let mut uploads = [(Decimal::ZERO, 0i64); 2];
+        let mut uploads = [(Decimal::ZERO, 0i64); 3];
         for brand in &self.brands {
             for (slot, (amt, cnt)) in sales.iter_mut().zip(brand.totals.sales) {
                 slot.0 += amt;
@@ -384,6 +386,22 @@ impl CategorySummary {
     }
 }
 
+/// 未列入 `STD_CATEGORIES` 的名称排名相同，稳定排序保留 BTreeMap 的文本升序。
+fn category_rank(name: &str) -> usize {
+    STD_CATEGORIES
+        .iter()
+        .position(|(category, _)| *category == name)
+        .unwrap_or(usize::MAX)
+}
+
+fn brand_rank(category: &str, brand: &str) -> usize {
+    STD_CATEGORIES
+        .iter()
+        .find(|(name, _)| *name == category)
+        .and_then(|(_, brands)| brands.iter().position(|name| *name == brand))
+        .unwrap_or(usize::MAX)
+}
+
 /// 品类品牌汇总：聚合、业务排序与五组指标投影由同一 module 拥有。
 /// Excel 格式、单位换算与大类合并由渲染负责。
 pub(crate) struct CategoryBrandSummary {
@@ -394,142 +412,47 @@ impl CategoryBrandSummary {
     #[cfg(test)]
     pub fn from_sales(sales: &SheetData) -> Result<Self, String> {
         let mut categories: BTreeMap<String, BTreeMap<String, BrandTotals>> = BTreeMap::new();
-        Self::accumulate_sales(sales, &mut categories, None, None)?;
+        Self::accumulate_sales(sales, &mut categories)?;
         Ok(Self::finalize(categories))
     }
 
-    /// 报表规则第4.2.1节：前3组取销售用券（排除退货），后2组取已上传明细按`提交时间`统计
-    /// 今日/本月单月累计上传（同一参考号取`更新时间`最新记录；品类/品牌按销售用券优先、发票兜底）。
-    pub fn from_inputs(
+    fn with_uploads(
         sales: &SheetData,
-        app_upload: &SheetData,
-        dig_upload: &SheetData,
-        uploads: &CurrentUploads<'_>,
-        invoices: &SheetData,
+        rows: &[ClassifiedUpload],
         today: NaiveDate,
-    ) -> Result<(Self, Option<String>), String> {
+    ) -> Result<Self, String> {
         let mut categories: BTreeMap<String, BTreeMap<String, BrandTotals>> = BTreeMap::new();
-        let mut sales_by_ref = UniqueIndex::default();
-        let mut sales_by_inv = UniqueIndex::default();
-        Self::accumulate_sales(
-            sales,
-            &mut categories,
-            Some(&mut sales_by_ref),
-            Some(&mut sales_by_inv),
-        )?;
-
-        let inv_h = &invoices.header;
-        let inv_no_idx = inv_h.require("数电发票号码", "发票明细.xlsx")?;
-        let inv_cat_idx = inv_h.require("大类", "发票明细.xlsx")?;
-        let inv_brand_idx = inv_h.require("品牌", "发票明细.xlsx")?;
-        let mut invoice_by_no = UniqueIndex::default();
-        for row in &invoices[1..] {
-            let no = cell_to_string(&row[inv_no_idx]);
-            if !no.is_empty() {
-                invoice_by_no.insert(
-                    no,
-                    (
-                        cell_to_string(&row[inv_cat_idx]),
-                        align_invoice_brand(&cell_to_string(&row[inv_brand_idx])).to_string(),
-                    ),
-                );
-            }
-        }
-
-        // 先使用按 UUID 去重后的已上传行，再跨两表按非空参考号取更新时间最新记录。
-        let mut candidates = Vec::new();
-        for (sheet, current_rows, label, is_digital) in [
-            (app_upload, &uploads.app, APPLIANCE_UPLOAD, false),
-            (dig_upload, &uploads.dig, DIGITAL_UPLOAD, true),
-        ] {
-            let h = &sheet.header;
-            let ref_idx = h.require("检索参考号", label)?;
-            let inv_idx = h.require("发票号码", label)?;
-            let status_idx = h.require("状态", label)?;
-            let submit_idx = h.require("提交时间", label)?;
-            let updated_idx = h.require("更新时间", label)?;
-            let subsidy_idx = h.require("补贴金额", label)?;
-            fn cell(row: &[Data], idx: usize) -> &Data {
-                row.get(idx).unwrap_or(&Data::Empty)
-            }
-            for row in current_rows {
-                candidates.push(UploadCandidate {
-                    reference: cell_to_string(cell(row, ref_idx)),
-                    updated_at: parse_cell_datetime(cell(row, updated_idx)),
-                    submit_date: parse_cell_datetime(cell(row, submit_idx)).map(|dt| dt.date()),
-                    status: cell_to_string(cell(row, status_idx)),
-                    invoice_no: cell_to_string(cell(row, inv_idx)),
-                    subsidy: cell_to_decimal(cell(row, subsidy_idx)).unwrap_or(Decimal::ZERO),
-                    is_digital,
-                });
-            }
-        }
-
-        fn complete(pair: Option<&(String, String)>) -> Option<&(String, String)> {
-            pair.filter(|(cat, brand)| !cat.is_empty() && (cat == "数码" || !brand.is_empty()))
-        }
-        // 最新时间并列时，状态、补贴金额、提交日期不同按未命中，与财务统筹同一索引。
-        let mut identity = UniqueIndex::default();
-        let mut first_row: BTreeMap<&str, &UploadCandidate> = BTreeMap::new();
-        let mut latest = Vec::new();
-        for item in crate::utils::latest::latest_by_key(
-            &candidates,
-            |item| (!item.reference.is_empty()).then_some(item.reference.as_str()),
-            |item| item.updated_at,
-        ) {
-            if item.reference.is_empty() {
-                latest.push(item);
+        Self::accumulate_sales(sales, &mut categories)?;
+        for item in rows {
+            let span = upload_span(item.submit_date, today);
+            if !span.yesterday && !span.month {
                 continue;
             }
-            identity.insert(
-                item.reference.clone(),
-                (item.status.clone(), item.subsidy, item.submit_date),
-            );
-            first_row.entry(item.reference.as_str()).or_insert(item);
-        }
-        for (reference, row) in &first_row {
-            if identity.get(reference).is_some() {
-                latest.push(*row);
-            }
-        }
-        let tie_warning = identity.warning("今日上传");
-        for item in latest {
-            if !UPLOADED_REMARKS.contains(&item.status.as_str()) {
-                continue;
-            }
-            let Some(submit_date) = item.submit_date else {
-                continue;
-            };
-            if submit_date.year() != today.year() || submit_date.month() != today.month() {
-                continue;
-            }
-            let (mut cat, brand) = complete(sales_by_ref.get(&item.reference))
-                .or_else(|| complete(sales_by_inv.get(&item.invoice_no)))
-                .or_else(|| invoice_by_no.get(&item.invoice_no))
-                .map_or_else(
-                    || (String::new(), String::new()),
-                    |(c, b)| (c.clone(), b.clone()),
-                );
-            if cat.is_empty() && item.is_digital {
-                cat = "数码".to_string();
-            }
-            let slot = categories.entry(cat).or_default().entry(brand).or_default();
-            slot.uploads[1].0 += item.subsidy;
-            slot.uploads[1].1 += 1;
-            if submit_date == today {
+            let slot = categories
+                .entry(item.category.clone())
+                .or_default()
+                .entry(item.brand.clone())
+                .or_default();
+            // 槽位依次为昨日、今日、本月。
+            if span.yesterday {
                 slot.uploads[0].0 += item.subsidy;
                 slot.uploads[0].1 += 1;
             }
+            if span.today {
+                slot.uploads[1].0 += item.subsidy;
+                slot.uploads[1].1 += 1;
+            }
+            if span.month {
+                slot.uploads[2].0 += item.subsidy;
+                slot.uploads[2].1 += 1;
+            }
         }
-
-        Ok((Self::finalize(categories), tie_warning))
+        Ok(Self::finalize(categories))
     }
 
     fn accumulate_sales(
         sales: &SheetData,
         categories: &mut BTreeMap<String, BTreeMap<String, BrandTotals>>,
-        mut sales_by_ref: Option<&mut UniqueIndex<(String, String)>>,
-        mut sales_by_inv: Option<&mut UniqueIndex<(String, String)>>,
     ) -> Result<(), String> {
         let h = &sales.header;
         let cat_idx = h.require("财务大类", "销售用券情况统计.xlsx")?;
@@ -537,24 +460,10 @@ impl CategoryBrandSummary {
         let sub_idx = h.require("补贴额", "销售用券情况统计.xlsx")?;
         let qty_idx = h.require("数量", "销售用券情况统计.xlsx")?;
         let remark_idx = h.require("备注", "销售用券情况统计.xlsx")?;
-        let ref_idx = h.find(&["参考号"]);
-        let inv_idx = h.find(&["数电发票号码"]);
 
         for row in &sales[1..] {
             let cat = cell_to_string(&row[cat_idx]);
             let brand = cell_to_string(&row[brand_idx]);
-            if let (Some(idx), Some(map)) = (ref_idx, sales_by_ref.as_deref_mut()) {
-                let key = cell_to_string(&row[idx]);
-                if !key.is_empty() {
-                    map.insert(key, (cat.clone(), brand.clone()));
-                }
-            }
-            if let (Some(idx), Some(map)) = (inv_idx, sales_by_inv.as_deref_mut()) {
-                let key = cell_to_string(&row[idx]);
-                if !key.is_empty() {
-                    map.insert(key, (cat.clone(), brand.clone()));
-                }
-            }
             let remark = cell_to_string(&row[remark_idx]);
             if remark == "退货-原单" || remark == "退货-退单" {
                 continue;
@@ -575,32 +484,15 @@ impl CategoryBrandSummary {
         let mut groups: Vec<_> = categories
             .into_iter()
             .map(|(category, brands)| {
-                let standard_brands = STD_CATEGORIES
-                    .iter()
-                    .find(|(name, _)| *name == category)
-                    .map(|(_, brands)| *brands)
-                    .unwrap_or_default();
                 let mut brands: Vec<_> = brands
                     .into_iter()
                     .map(|(brand, totals)| BrandSummary { brand, totals })
                     .collect();
-                // BTreeMap 已按文本升序提供新增品牌；稳定排序将标准品牌移至业务位置。
-                brands.sort_by_key(|brand| {
-                    standard_brands
-                        .iter()
-                        .position(|name| *name == brand.brand)
-                        .unwrap_or(usize::MAX)
-                });
+                brands.sort_by_key(|brand| brand_rank(&category, &brand.brand));
                 CategorySummary { category, brands }
             })
             .collect();
-        // 标准品类使用业务顺序，新增品类保持 BTreeMap 的文本升序。
-        groups.sort_by_key(|group| {
-            STD_CATEGORIES
-                .iter()
-                .position(|(name, _)| *name == group.category)
-                .unwrap_or(usize::MAX)
-        });
+        groups.sort_by_key(|group| category_rank(&group.category));
         Self { groups }
     }
 
@@ -609,10 +501,248 @@ impl CategoryBrandSummary {
     }
 }
 
+struct ClassifiedUpload {
+    category: String,
+    brand: String,
+    subsidy: Decimal,
+    submit_date: NaiveDate,
+}
+
+/// 报表规则第4.2.1节：已上传按参考号取最新并解析品类品牌。今日、昨日、本月由调用方按提交日期筛选。
+fn classify_uploads(
+    sales: &SheetData,
+    app_upload: &SheetData,
+    dig_upload: &SheetData,
+    uploads: &CurrentUploads<'_>,
+    invoices: &SheetData,
+) -> Result<(Vec<ClassifiedUpload>, Vec<String>), String> {
+    let h = &sales.header;
+    let cat_idx = h.require("财务大类", "销售用券情况统计.xlsx")?;
+    let brand_idx = h.require("品牌", "销售用券情况统计.xlsx")?;
+    let ref_idx = h.find(&["参考号"]);
+    let sales_inv_idx = h.find(&["数电发票号码"]);
+    let mut sales_by_ref = UniqueIndex::default();
+    let mut sales_by_inv = UniqueIndex::default();
+    for row in &sales[1..] {
+        let cat = cell_to_string(&row[cat_idx]);
+        let brand = cell_to_string(&row[brand_idx]);
+        if let Some(idx) = ref_idx {
+            let key = cell_to_string(&row[idx]);
+            if !key.is_empty() {
+                sales_by_ref.insert(key, (cat.clone(), brand.clone()));
+            }
+        }
+        if let Some(idx) = sales_inv_idx {
+            let key = cell_to_string(&row[idx]);
+            if !key.is_empty() {
+                sales_by_inv.insert(key, (cat.clone(), brand.clone()));
+            }
+        }
+    }
+
+    let inv_h = &invoices.header;
+    let inv_no_idx = inv_h.require("数电发票号码", "发票明细.xlsx")?;
+    let inv_cat_idx = inv_h.require("大类", "发票明细.xlsx")?;
+    let inv_brand_idx = inv_h.require("品牌", "发票明细.xlsx")?;
+    let mut invoice_by_no = UniqueIndex::default();
+    for row in &invoices[1..] {
+        let no = cell_to_string(&row[inv_no_idx]);
+        if !no.is_empty() {
+            invoice_by_no.insert(
+                no,
+                (
+                    cell_to_string(&row[inv_cat_idx]),
+                    align_invoice_brand(&cell_to_string(&row[inv_brand_idx])).to_string(),
+                ),
+            );
+        }
+    }
+
+    // 先使用按 UUID 去重后的已上传行，再跨两表按非空参考号取更新时间最新记录。
+    let mut candidates = Vec::new();
+    for (sheet, current_rows, label, is_digital) in [
+        (app_upload, &uploads.app, APPLIANCE_UPLOAD, false),
+        (dig_upload, &uploads.dig, DIGITAL_UPLOAD, true),
+    ] {
+        let h = &sheet.header;
+        let ref_idx = h.require("检索参考号", label)?;
+        let inv_idx = h.require("发票号码", label)?;
+        let status_idx = h.require("状态", label)?;
+        let submit_idx = h.require("提交时间", label)?;
+        let updated_idx = h.require("更新时间", label)?;
+        let subsidy_idx = h.require("补贴金额", label)?;
+        fn cell(row: &[Data], idx: usize) -> &Data {
+            row.get(idx).unwrap_or(&Data::Empty)
+        }
+        for row in current_rows {
+            candidates.push(UploadCandidate {
+                reference: cell_to_string(cell(row, ref_idx)),
+                updated_at: parse_cell_datetime(cell(row, updated_idx)),
+                submit: SubmitTime::parse(cell(row, submit_idx)),
+                status: cell_to_string(cell(row, status_idx)),
+                invoice_no: cell_to_string(cell(row, inv_idx)),
+                subsidy: cell_to_decimal(cell(row, subsidy_idx)).unwrap_or(Decimal::ZERO),
+                is_digital,
+            });
+        }
+    }
+
+    fn complete(pair: Option<&(String, String)>) -> Option<&(String, String)> {
+        pair.filter(|(cat, brand)| !cat.is_empty() && (cat == "数码" || !brand.is_empty()))
+    }
+    // 最新时间并列时，状态、补贴金额、提交日期不同按未命中，与财务统筹同一索引。
+    let mut identity = UniqueIndex::default();
+    let mut first_row: BTreeMap<&str, &UploadCandidate> = BTreeMap::new();
+    let mut latest = Vec::new();
+    for item in crate::utils::latest::latest_by_key(
+        &candidates,
+        |item| (!item.reference.is_empty()).then_some(item.reference.as_str()),
+        |item| item.updated_at,
+    ) {
+        if item.reference.is_empty() {
+            latest.push(item);
+            continue;
+        }
+        identity.insert(
+            item.reference.clone(),
+            (item.status.clone(), item.subsidy, item.submit.date()),
+        );
+        first_row.entry(item.reference.as_str()).or_insert(item);
+    }
+    for (reference, row) in &first_row {
+        if identity.get(reference).is_some() {
+            latest.push(*row);
+        }
+    }
+    let mut warnings = Vec::new();
+    if let Some(warning) = identity.warning("昨日上传、今日上传、本月单月累计上传")
+    {
+        warnings.push(warning);
+    }
+    let mut classified = Vec::new();
+    let mut unparsed_refs = Vec::new();
+    for item in latest {
+        if !UPLOADED_REMARKS.contains(&item.status.as_str()) {
+            continue;
+        }
+        let SubmitTime::Date(submit_date) = item.submit else {
+            if matches!(item.submit, SubmitTime::Unparsed) {
+                unparsed_refs.push(item.reference.clone());
+            }
+            continue;
+        };
+        let (mut cat, brand) = complete(sales_by_ref.get(&item.reference))
+            .or_else(|| complete(sales_by_inv.get(&item.invoice_no)))
+            .or_else(|| invoice_by_no.get(&item.invoice_no))
+            .map_or_else(
+                || (String::new(), String::new()),
+                |(c, b)| (c.clone(), b.clone()),
+            );
+        if cat.is_empty() && item.is_digital {
+            cat = "数码".to_string();
+        }
+        classified.push(ClassifiedUpload {
+            category: cat,
+            brand,
+            subsidy: item.subsidy,
+            submit_date,
+        });
+    }
+    if let Some(warning) = unparsed_submit_warning(&unparsed_refs) {
+        warnings.push(warning);
+    }
+    Ok((classified, warnings))
+}
+
+/// 品类品牌汇总与收尾表共用一次已上传分类。
+pub(crate) fn summaries(
+    sales: &SheetData,
+    app_upload: &SheetData,
+    dig_upload: &SheetData,
+    uploads: &CurrentUploads<'_>,
+    invoices: &SheetData,
+    today: NaiveDate,
+) -> Result<(CategoryBrandSummary, ClosingSummary, Vec<String>), String> {
+    let (rows, warnings) = classify_uploads(sales, app_upload, dig_upload, uploads, invoices)?;
+    Ok((
+        CategoryBrandSummary::with_uploads(sales, &rows, today)?,
+        ClosingSummary::with_uploads(sales, &rows, today)?,
+        warnings,
+    ))
+}
+
+fn unparsed_submit_warning(references: &[String]) -> Option<String> {
+    if references.is_empty() {
+        return None;
+    }
+    let shown: Vec<_> = references
+        .iter()
+        .take(5)
+        .map(|reference| {
+            if reference.is_empty() {
+                "空参考号"
+            } else {
+                reference.as_str()
+            }
+        })
+        .collect();
+    let samples = if references.len() <= 5 {
+        shown.join("、")
+    } else {
+        format!("前5个：{}", shown.join("、"))
+    };
+    Some(format!(
+        "提交时间：{} 条记录无法解析，未计入昨日上传、今日上传和本月单月累计上传（{samples}）",
+        references.len()
+    ))
+}
+
+#[derive(Clone, Copy)]
+enum SubmitTime {
+    Blank,
+    Unparsed,
+    Date(NaiveDate),
+}
+
+impl SubmitTime {
+    fn parse(cell: &Data) -> Self {
+        if let Some(date) = parse_cell_datetime(cell) {
+            Self::Date(date.date())
+        } else if is_blank_cell(cell) {
+            Self::Blank
+        } else {
+            Self::Unparsed
+        }
+    }
+
+    /// 空白和无法解析都不参与冲突比较，两者都相当于没有提交日期。
+    fn date(self) -> Option<NaiveDate> {
+        match self {
+            Self::Date(date) => Some(date),
+            Self::Blank | Self::Unparsed => None,
+        }
+    }
+}
+
+struct UploadSpan {
+    yesterday: bool,
+    today: bool,
+    month: bool,
+}
+
+fn upload_span(date: NaiveDate, today: NaiveDate) -> UploadSpan {
+    let month = date.year() == today.year() && date.month() == today.month();
+    UploadSpan {
+        yesterday: Some(date) == today.checked_sub_days(Days::new(1)),
+        today: month && date == today,
+        month,
+    }
+}
+
 struct UploadCandidate {
     reference: String,
     updated_at: Option<chrono::NaiveDateTime>,
-    submit_date: Option<NaiveDate>,
+    submit: SubmitTime,
     status: String,
     invoice_no: String,
     subsidy: Decimal,
@@ -635,10 +765,11 @@ impl AmountCount {
     }
 }
 
-/// 一个财务大类或品牌的收尾指标。槽位依次为 1–11 月、12 月、全年、已回款、审核通过未回款、待审核、审核失败、未上传。
+/// 一个财务大类或品牌的收尾指标。槽位依次为 1–11 月、12 月、全年、已回款、审核通过未回款、待审核、审核失败、未上传。上传槽位为昨日、本月累计。
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ClosingMetrics {
     slots: [AmountCount; 8],
+    uploads: [AmountCount; 2],
 }
 
 impl ClosingMetrics {
@@ -647,7 +778,20 @@ impl ClosingMetrics {
         for (slot, other) in slots.iter_mut().zip(other.slots) {
             *slot = slot.add(other.amount, other.count);
         }
-        Self { slots }
+        let mut uploads = self.uploads;
+        for (slot, other) in uploads.iter_mut().zip(other.uploads) {
+            *slot = slot.add(other.amount, other.count);
+        }
+        Self { slots, uploads }
+    }
+
+    fn add_upload(&mut self, index: usize, amount: Decimal, count: i64) {
+        self.uploads[index] = self.uploads[index].add(amount, count);
+    }
+
+    /// 昨日上传、本月累计上传。金额是补贴金额，台数是上传记录条数。
+    pub fn uploads(self) -> [(Decimal, i64); 2] {
+        self.uploads.map(|slot| (slot.amount, slot.count))
     }
 
     /// 国补发生额：1–11 月、12 月、全年。月份只看单据日期，不限年份。
@@ -724,8 +868,42 @@ pub(crate) struct ClosingSummary {
 }
 
 impl ClosingSummary {
-    /// 报表规则第4.7节。
+    /// 报表规则第4.7节。发生额与回款只读销售用券；上传列由 `summaries` 填入。
+    #[cfg(test)]
     pub fn from_sales(sales: &SheetData) -> Result<Self, String> {
+        Ok(Self::finalize(Self::sales_categories(sales)?))
+    }
+
+    fn with_uploads(
+        sales: &SheetData,
+        rows: &[ClassifiedUpload],
+        today: NaiveDate,
+    ) -> Result<Self, String> {
+        let mut categories = Self::sales_categories(sales)?;
+        for item in rows {
+            let span = upload_span(item.submit_date, today);
+            if !span.yesterday && !span.month {
+                continue;
+            }
+            let metrics = categories
+                .entry(item.category.clone())
+                .or_default()
+                .entry(item.brand.clone())
+                .or_default();
+            // 槽位依次为昨日、本月累计。
+            if span.yesterday {
+                metrics.add_upload(0, item.subsidy, 1);
+            }
+            if span.month {
+                metrics.add_upload(1, item.subsidy, 1);
+            }
+        }
+        Ok(Self::finalize(categories))
+    }
+
+    fn sales_categories(
+        sales: &SheetData,
+    ) -> Result<BTreeMap<String, BTreeMap<String, ClosingMetrics>>, String> {
         let h = &sales.header;
         let cat_idx = h.require("财务大类", "销售用券情况统计.xlsx")?;
         let brand_idx = h.require("品牌", "销售用券情况统计.xlsx")?;
@@ -759,37 +937,22 @@ impl ClosingSummary {
                 metrics.add_status(status, amount, count);
             }
         }
-        Ok(Self::finalize(categories))
+        Ok(categories)
     }
 
     fn finalize(categories: BTreeMap<String, BTreeMap<String, ClosingMetrics>>) -> Self {
         let mut groups: Vec<_> = categories
             .into_iter()
             .map(|(category, brands)| {
-                let standard_brands = STD_CATEGORIES
-                    .iter()
-                    .find(|(name, _)| *name == category)
-                    .map(|(_, brands)| *brands)
-                    .unwrap_or_default();
                 let mut brands: Vec<_> = brands
                     .into_iter()
                     .map(|(brand, metrics)| ClosingBrand { brand, metrics })
                     .collect();
-                brands.sort_by_key(|brand| {
-                    standard_brands
-                        .iter()
-                        .position(|name| *name == brand.brand)
-                        .unwrap_or(usize::MAX)
-                });
+                brands.sort_by_key(|brand| brand_rank(&category, &brand.brand));
                 ClosingCategory { category, brands }
             })
             .collect();
-        groups.sort_by_key(|group| {
-            STD_CATEGORIES
-                .iter()
-                .position(|(name, _)| *name == group.category)
-                .unwrap_or(usize::MAX)
-        });
+        groups.sort_by_key(|group| category_rank(&group.category));
         Self { groups }
     }
 
@@ -931,7 +1094,7 @@ impl DetailSection {
         self.highlight_rows.get(index).copied().unwrap_or(false)
     }
 
-    /// 前 8 列为固定字段，后接各区块附加列；状态列固定写“审核失败”。
+    /// 固定字段后接各区块附加列。记录已按状态筛成审核失败，不再输出状态列。
     fn failed(
         rows: FailedRows<'_>,
         source: &SheetData,
@@ -939,7 +1102,6 @@ impl DetailSection {
         extra_headers: &[&str],
     ) -> Result<Self, String> {
         let mut headers: Vec<String> = FAILED_FIELDS.iter().map(|f| f.to_string()).collect();
-        headers.insert(2, "状态".into());
         headers.extend(extra_headers.iter().map(|h| h.to_string()));
         // 没有失败记录时不要求固定字段存在。
         let columns = if rows.is_empty() {
@@ -954,7 +1116,6 @@ impl DetailSection {
                     .iter()
                     .map(|column| column.cell(row).clone())
                     .collect();
-                values.insert(2, Data::String("审核失败".into()));
                 values.extend(extras);
                 values
             })
@@ -1341,6 +1502,7 @@ mod tests {
                 (Decimal::from(5), 2),
                 zero,
                 zero,
+                zero,
                 zero
             ]
         );
@@ -1349,6 +1511,7 @@ mod tests {
             [
                 (Decimal::from(8), 0),
                 (Decimal::from(8), 0),
+                zero,
                 zero,
                 zero,
                 zero
@@ -1361,6 +1524,7 @@ mod tests {
                 (Decimal::from(6), 1),
                 zero,
                 zero,
+                zero,
                 zero
             ]
         );
@@ -1369,6 +1533,7 @@ mod tests {
             [
                 (Decimal::from(3), 1),
                 (Decimal::from(3), 1),
+                zero,
                 zero,
                 zero,
                 zero
@@ -1380,6 +1545,7 @@ mod tests {
                 (Decimal::from(4), 1),
                 zero,
                 (Decimal::from(4), 1),
+                zero,
                 zero,
                 zero
             ]
@@ -1393,6 +1559,7 @@ mod tests {
                 (Decimal::from(4), 1),
                 zero,
                 zero,
+                zero,
             ]
         );
         assert_eq!(
@@ -1402,13 +1569,14 @@ mod tests {
                 zero,
                 (Decimal::from(8), 1),
                 zero,
+                zero,
                 zero
             ]
         );
-        assert_eq!(summary.categories()[2].brands[0].statuses(), [zero; 5]);
-        assert_eq!(summary.categories()[2].totals(), [zero; 5]);
-        assert_eq!(summary.categories()[3].brands[0].statuses(), [zero; 5]);
-        assert_eq!(summary.categories()[3].totals(), [zero; 5]);
+        assert_eq!(summary.categories()[2].brands[0].statuses(), [zero; 6]);
+        assert_eq!(summary.categories()[2].totals(), [zero; 6]);
+        assert_eq!(summary.categories()[3].brands[0].statuses(), [zero; 6]);
+        assert_eq!(summary.categories()[3].totals(), [zero; 6]);
     }
 
     #[test]
@@ -1423,6 +1591,7 @@ mod tests {
                 s("备注"),
                 s("参考号"),
                 s("数电发票号码"),
+                s("单据日期"),
             ],
             vec![
                 s("冰箱"),
@@ -1432,6 +1601,15 @@ mod tests {
                 s("已回款"),
                 s("REF-1"),
                 s("INV-1"),
+            ],
+            vec![
+                s("冰箱"),
+                s("海尔"),
+                Data::Int(0),
+                Data::Int(0),
+                s("其他"),
+                s("REF-YDAY"),
+                s(""),
             ],
         ]);
         let up_header = vec![
@@ -1497,6 +1675,16 @@ mod tests {
                 "2026-12-12 11:00:00",
                 200,
             ),
+            // 昨日：计入昨日和本月，不计入今日。
+            up_row(
+                "U8",
+                "REF-YDAY",
+                "INV-1",
+                "已回款",
+                "2026-12-11 08:00:00",
+                "2026-12-11 08:00:00",
+                40,
+            ),
         ]);
         let dig_upload = SheetData::new(vec![
             up_header,
@@ -1528,15 +1716,8 @@ mod tests {
         ]);
         let uploads = CurrentUploads::from_sheets(&app_upload, &dig_upload).unwrap();
         let today = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
-        let (summary, _) = CategoryBrandSummary::from_inputs(
-            &sales,
-            &app_upload,
-            &dig_upload,
-            &uploads,
-            &invoices,
-            today,
-        )
-        .unwrap();
+        let (summary, _, _) =
+            summaries(&sales, &app_upload, &dig_upload, &uploads, &invoices, today).unwrap();
 
         let find = |cat: &str, brand: &str| {
             summary
@@ -1551,21 +1732,22 @@ mod tests {
                 .statuses()
         };
         let zero = (Decimal::ZERO, 0);
-        // 冰箱/海尔：今日 500/1，本月 500/1（旧失败记录已被更新记录取代）。
+        // 冰箱/海尔：昨日 40/1，今日 500/1，本月 540/2（旧失败记录已被更新记录取代）。
         assert_eq!(
             find("冰箱", "海尔"),
             [
                 (Decimal::from(500), 1),
                 (Decimal::from(500), 1),
                 zero,
+                (Decimal::from(40), 1),
                 (Decimal::from(500), 1),
-                (Decimal::from(500), 1),
+                (Decimal::from(540), 2),
             ]
         );
-        // 数码/VIVO：发票兜底 + vivo→VIVO，今日 0，本月 300/1；数码大类合计含发票大类为空的 U7（今日 150/1，本月 450/2）。
+        // 数码/VIVO：发票兜底 + vivo→VIVO，昨日 0，今日 0，本月 300/1；数码大类合计含发票大类为空的 U7（今日 150/1，本月 450/2）。
         assert_eq!(
             find("数码", "VIVO"),
-            [zero, zero, zero, zero, (Decimal::from(300), 1)]
+            [zero, zero, zero, zero, zero, (Decimal::from(300), 1)]
         );
         let digital = summary
             .categories()
@@ -1578,14 +1760,16 @@ mod tests {
                 zero,
                 zero,
                 zero,
+                zero,
                 (Decimal::from(150), 1),
                 (Decimal::from(450), 2)
             ]
         );
-        // 家电未命中大类/品牌：归入 ("", "")，今日 200/1，本月 200/1。
+        // 家电未命中大类/品牌：归入 ("", "")，昨日 0，今日 200/1，本月 200/1。
         assert_eq!(
             find("", ""),
             [
+                zero,
                 zero,
                 zero,
                 zero,
@@ -1607,6 +1791,7 @@ mod tests {
                 text("数量"),
                 text("备注"),
                 text("参考号"),
+                text("单据日期"),
             ],
             vec![
                 text("冰箱"),
@@ -1655,7 +1840,7 @@ mod tests {
         let empty = SheetData::new(vec![uploads[0].clone()]);
         let invoices = SheetData::new(vec![vec![text("数电发票号码"), text("大类"), text("品牌")]]);
         let current = CurrentUploads::from_sheets(&uploads, &empty).unwrap();
-        let (summary, warning) = CategoryBrandSummary::from_inputs(
+        let (summary, _, warnings) = summaries(
             &sales,
             &uploads,
             &empty,
@@ -1665,11 +1850,72 @@ mod tests {
         )
         .unwrap();
         let haier = summary.categories()[0].brands()[0].statuses();
-        assert_eq!(haier[3], (Decimal::from(500), 1));
         assert_eq!(haier[4], (Decimal::from(500), 1));
+        assert_eq!(haier[5], (Decimal::from(500), 1));
         assert_eq!(
-            warning.as_deref(),
-            Some("今日上传：1 个键对应多条内容不同的记录，已按未命中处理（DIFF）")
+            warnings,
+            vec![
+                "昨日上传、今日上传、本月单月累计上传：1 个键对应多条内容不同的记录，已按未命中处理（DIFF）"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn unparsed_submit_time_is_omitted_and_warned() {
+        let text = |value: &str| Data::String(value.into());
+        let sales = SheetData::new(vec![vec![
+            text("财务大类"),
+            text("品牌"),
+            text("补贴额"),
+            text("数量"),
+            text("备注"),
+            text("单据日期"),
+        ]]);
+        let header = vec![
+            text("实时清分UUID"),
+            text("检索参考号"),
+            text("发票号码"),
+            text("状态"),
+            text("提交时间"),
+            text("更新时间"),
+            text("补贴金额"),
+        ];
+        let row = |uuid: &str, reference: &str, submitted: &str, amount: i64| {
+            vec![
+                text(uuid),
+                text(reference),
+                text(""),
+                text("已回款"),
+                text(submitted),
+                text("2026-12-18 10:00:00"),
+                Data::Int(amount),
+            ]
+        };
+        let uploads = SheetData::new(vec![
+            header,
+            row("U1", "BAD", "2026年12月18日", 100),
+            row("U2", "BLANK", "", 50),
+        ]);
+        let empty = SheetData::new(vec![uploads[0].clone()]);
+        let invoices = SheetData::new(vec![vec![text("数电发票号码"), text("大类"), text("品牌")]]);
+        let current = CurrentUploads::from_sheets(&empty, &uploads).unwrap();
+        let (summary, _, warnings) = summaries(
+            &sales,
+            &empty,
+            &uploads,
+            &current,
+            &invoices,
+            NaiveDate::from_ymd_opt(2026, 12, 19).unwrap(),
+        )
+        .unwrap();
+        assert!(summary.categories().is_empty());
+        assert_eq!(
+            warnings,
+            vec![
+                "提交时间：1 条记录无法解析，未计入昨日上传、今日上传和本月单月累计上传（BAD）"
+                    .to_string()
+            ]
         );
     }
 
@@ -1892,14 +2138,14 @@ mod tests {
 
         // 1. App failed sorted by product name (INV1 "海尔冰箱" < INV2 "美的空调" < empty)
         let [app, dig] = datasets.failed();
-        assert_eq!(app.headers().len(), 9);
-        assert_eq!(column(app, 8), ["海尔冰箱", "美的空调", ""]);
-        assert_eq!(column(app, 2), ["审核失败"; 3]);
+        assert_eq!(app.headers().len(), 8);
+        assert!(!app.headers().iter().any(|header| header == "状态"));
+        assert_eq!(column(app, 7), ["海尔冰箱", "美的空调", ""]);
 
         // 2. Dig failed extracts IMEI1 and IMEI2 in original order
-        assert_eq!(&dig.headers()[8..], ["IMEI1", "IMEI2"]);
-        assert_eq!(column(dig, 8), ["EM1", "EM5"]);
-        assert_eq!(column(dig, 9), ["EM2", "EM6"]);
+        assert_eq!(&dig.headers()[7..], ["IMEI1", "IMEI2"]);
+        assert_eq!(column(dig, 7), ["EM1", "EM5"]);
+        assert_eq!(column(dig, 8), ["EM2", "EM6"]);
 
         // 3. Invoices sorted by doc_no ascending with empty last (DOC1 < DOC2 < empty)
         // 并按 §4.5.1 字段名映射列序（匹配单据号在第 8 列，下标 7）。
@@ -1956,6 +2202,113 @@ mod tests {
             index.warning("发票商品名称索引").as_deref(),
             Some("发票商品名称索引：1 个键对应多条内容不同的记录，已按未命中处理（INV1）")
         );
+    }
+
+    /// 报表规则第4.7.1节：昨日是运行日前一天，累计上传是运行日所在月。跨月的昨日只进昨日。
+    #[test]
+    fn closing_uploads_split_yesterday_from_the_current_month() {
+        let text = |value: &str| Data::String(value.into());
+        let sales = SheetData::new(vec![
+            vec![
+                text("财务大类"),
+                text("品牌"),
+                text("补贴额"),
+                text("数量"),
+                text("备注"),
+                text("单据日期"),
+                text("参考号"),
+                text("数电发票号码"),
+            ],
+            vec![
+                text("冰箱"),
+                text("海尔"),
+                text("1"),
+                text("1"),
+                text("已回款"),
+                text("2026-11-01"),
+                text("YDAY"),
+                text(""),
+            ],
+            vec![
+                text("冰箱"),
+                text("海尔"),
+                text("1"),
+                text("1"),
+                text("已回款"),
+                text("2026-12-01"),
+                text("TODAY"),
+                text(""),
+            ],
+            vec![
+                text("冰箱"),
+                text("海尔"),
+                text("1"),
+                text("1"),
+                text("已回款"),
+                text("2026-11-01"),
+                text("OLD"),
+                text(""),
+            ],
+        ]);
+        let header = vec![
+            text("实时清分UUID"),
+            text("检索参考号"),
+            text("发票号码"),
+            text("状态"),
+            text("提交时间"),
+            text("更新时间"),
+            text("补贴金额"),
+        ];
+        let row = |uuid: &str, reference: &str, submit: &str, amount: i64| {
+            vec![
+                text(uuid),
+                text(reference),
+                text(""),
+                text("已回款"),
+                text(submit),
+                text(submit),
+                Data::Int(amount),
+            ]
+        };
+        let uploads = SheetData::new(vec![
+            header,
+            row("U1", "YDAY", "2026-11-30 09:00:00", 10),
+            row("U2", "TODAY", "2026-12-01 09:00:00", 20),
+            row("U3", "OLD", "2026-11-29 09:00:00", 30),
+            row("U4", "NONE", "2026-11-30 09:00:00", 40),
+        ]);
+        let empty = SheetData::new(vec![uploads[0].clone()]);
+        let invoices = SheetData::new(vec![vec![text("数电发票号码"), text("大类"), text("品牌")]]);
+        let current = CurrentUploads::from_sheets(&uploads, &empty).unwrap();
+        let (_, summary, _) = summaries(
+            &sales,
+            &uploads,
+            &empty,
+            &current,
+            &invoices,
+            NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+        )
+        .unwrap();
+        let yuan = |amount: i64, count: i64| (Decimal::from(amount), count);
+        let haier = summary.categories()[0].brands()[0].metrics();
+        assert_eq!(haier.uploads(), [yuan(10, 1), yuan(20, 1)]);
+        let missed = summary
+            .categories()
+            .iter()
+            .find(|group| group.category().is_empty())
+            .unwrap()
+            .brands()[0]
+            .metrics();
+        assert_eq!(missed.uploads(), [yuan(40, 1), yuan(0, 0)]);
+        let counted: i64 = summary
+            .categories()
+            .iter()
+            .flat_map(|group| group.brands())
+            .map(|brand| brand.metrics().uploads()[0].0 + brand.metrics().uploads()[1].0)
+            .sum::<Decimal>()
+            .to_i64()
+            .unwrap();
+        assert_eq!(counted, 70);
     }
 
     /// 报表规则第4.7节：发生额按单据日期汇总全部明细，含退货；状态列只计五种备注；无日期只进全年。

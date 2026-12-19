@@ -629,7 +629,10 @@ impl RefundSubsidyIndex {
                 }
             }
             if let Value::Text(reference) = &row.values[REFERENCE] {
-                by_reference.insert(reference.clone(), subsidy_text.clone());
+                let key = reference.trim();
+                if !key.is_empty() {
+                    by_reference.insert(key.to_string(), subsidy_text.clone());
+                }
             }
         }
         Self {
@@ -643,7 +646,7 @@ impl RefundSubsidyIndex {
     pub(super) fn matched(&self, order_no: &str, reference: &str) -> Option<Decimal> {
         for (index, key) in [
             (&self.by_order, order_no.trim()),
-            (&self.by_reference, reference),
+            (&self.by_reference, reference.trim()),
         ] {
             match index.resolve(Some(key)) {
                 PriorityOutcome::Unique(value) => return Decimal::from_str(&value).ok(),
@@ -1635,6 +1638,28 @@ mod tests {
         assert_eq!(
             index.matched(" ORD-TRIM ", ""),
             Some(Decimal::from_str("88.00").unwrap())
+        );
+
+        // §5.7：第二级同样去掉首尾空白，输出里的参考号原值不变。
+        let reference_table = Table {
+            columns: output_columns(),
+            rows: vec![Row {
+                values: {
+                    let mut values = make("", "66.00");
+                    values[REFERENCE] = Value::Text(" REF-TRIM ".into());
+                    values
+                },
+                fill: None,
+            }],
+        };
+        let index = RefundSubsidyIndex::from_table(&reference_table);
+        assert_eq!(
+            index.matched("", "REF-TRIM"),
+            Some(Decimal::from_str("66.00").unwrap())
+        );
+        assert_eq!(
+            index.matched("OTHER", " REF-TRIM "),
+            Some(Decimal::from_str("66.00").unwrap())
         );
     }
 

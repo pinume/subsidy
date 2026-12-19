@@ -158,16 +158,25 @@ fn real_dataset_invariants() {
 
     let r_cat = wb1.worksheet_range("品类品牌汇总").unwrap();
     assert!(r_cat.height() > 5);
-    assert_eq!(r_cat.width(), 10);
+    assert_eq!(r_cat.width(), 12);
+    assert_eq!(
+        r_cat.get_value((3, 6)),
+        Some(&Data::String("12月上传情况".into()))
+    );
     for (col, label) in [
         (2, "国补发生额"),
         (4, "未上传"),
-        (6, "今日上传"),
-        (8, "本月单月累计上传"),
+        (6, "昨日上传"),
+        (8, "今日上传"),
+        (10, "本月单月累计上传"),
     ] {
-        assert_eq!(r_cat.get_value((3, col)), Some(&Data::String(label.into())));
+        let header_row = if col <= 4 { 3 } else { 4 };
         assert_eq!(
-            r_cat.get_value((4, col)),
+            r_cat.get_value((header_row, col)),
+            Some(&Data::String(label.into()))
+        );
+        assert_eq!(
+            r_cat.get_value((5, col)),
             Some(&Data::String("金额（万元）".into()))
         );
     }
@@ -178,14 +187,14 @@ fn real_dataset_invariants() {
     };
     let named = |cell: &Data| matches!(cell, Data::String(text) if !text.is_empty());
     let mut digital_rows = 0usize;
-    let data_rows: Vec<_> = r_cat.rows().skip(5).collect();
+    let data_rows: Vec<_> = r_cat.rows().skip(6).collect();
     let (last, body) = data_rows.split_last().unwrap();
     assert_eq!(last[0], Data::String("总计".into()));
     assert!(last[1].is_empty());
-    let mut block_sums = [0.0f64; 8];
+    let mut block_sums = [0.0f64; 10];
     let mut block_brands = 0usize;
     let mut block_unnamed = false;
-    let mut grand_sums = [0.0f64; 8];
+    let mut grand_sums = [0.0f64; 10];
     for row in body {
         if row[0] == Data::String("数码".into()) && row[1].is_empty() {
             assert_eq!(block_brands, 0, "数码前的大类缺少总计");
@@ -198,12 +207,12 @@ fn real_dataset_invariants() {
             for (idx, expected) in block_sums.into_iter().enumerate() {
                 assert!((num(&row[2 + idx]) - expected).abs() < 0.001);
             }
-            block_sums = [0.0; 8];
+            block_sums = [0.0; 10];
             block_brands = 0;
             block_unnamed = false;
         } else if named(&row[0]) && block_brands > 0 {
             assert!(block_unnamed, "大类缺少总计");
-            block_sums = [0.0; 8];
+            block_sums = [0.0; 10];
             block_brands = 1;
             block_unnamed = false;
             for (idx, slot) in block_sums.iter_mut().enumerate() {
@@ -269,16 +278,13 @@ fn real_dataset_invariants() {
 
     // 审核失败明细的笔数与汇总一致；家电电脑区块按商品名称排序、空值置后。
     let r_fail = wb1.worksheet_range("审核失败明细").unwrap();
-    let fail_cnt = r_fail
-        .rows()
-        .filter(|row| row.get(2).is_some_and(|c| c == "审核失败"))
-        .count();
-    assert_eq!(fail_cnt as f64, number(12, 6));
     let sections = data_sections(&r_fail);
+    let fail_cnt: usize = sections.iter().map(|section| section.len()).sum();
+    assert_eq!(fail_cnt as f64, number(12, 6));
     let product_names: Vec<_> = sections[0]
         .iter()
         .map(|row| {
-            let value = row[8].to_string();
+            let value = row[7].to_string();
             (value.is_empty(), value)
         })
         .collect();
