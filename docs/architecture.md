@@ -15,7 +15,7 @@
 | `io/xlsx_writer.rs` | 按列类型写单表 XLSX，业务填色优先于斑马纹 |
 | `io/publisher.rs` | 结果发布的共同生命周期（`write_and_publish`）：同目录临时文件生成、写入、替换与清理；失败保留旧结果 |
 | `reporting/data.rs`、`reader.rs` | 标准明细读取、表头与类型映射、商户号及异常底色解析 |
-| `reporting/summary_data.rs` | 汇总指标、品类品牌聚合与排序、异常行索引 |
+| `reporting/summary_data.rs` | 汇总指标、品类品牌聚合与排序、异常行索引、国补收尾工作表 |
 | `reporting/summary_wb.rs`、`finance_wb.rs` | 分别生成汇总和财务统筹工作簿 |
 | `reporting/reconciler.rs`、`unique_index.rs` | 财务统筹对账匹配与业务键唯一性/冲突告警 |
 | `reporting/ledger.rs` | 读取原始数据并生成两份台账 |

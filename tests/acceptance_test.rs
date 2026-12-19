@@ -16,7 +16,7 @@ use test_support::unique_temp_path;
 
 /// 真实数据验收：数据会持续更新，只断言任意批次都成立的关系，不写死批次计数。
 #[test]
-#[ignore = "requires a raw dataset via COMBINE_SOURCE_DIR (any batch, e.g. ~/yz/data)"]
+#[ignore = "requires a raw dataset via COMBINE_SOURCE_DIR"]
 fn real_dataset_invariants() {
     let source_dir = std::env::var_os("COMBINE_SOURCE_DIR")
         .map(std::path::PathBuf::from)
