@@ -13,7 +13,7 @@ pub fn run_all(input_dir: &Path) -> Result<bool, ProcessError> {
     let cleaned = ensure_output_dir(input_dir)?;
     let _lock = acquire_run_lock(&cleaned)?;
     let cleaning_ok = clean_all(input_dir);
-    let reports_ok = super::reports::run_all(input_dir, &cleaned);
+    let reports_ok = super::reports::run_all(input_dir, &cleaned, cleaning_ok);
     Ok(cleaning_ok && reports_ok)
 }
 

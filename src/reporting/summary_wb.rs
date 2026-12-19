@@ -44,7 +44,7 @@ pub(crate) fn generate_with_inputs(
         &uploads,
     )?;
     let today = chrono::Local::now().date_naive();
-    let category_brands = CategoryBrandSummary::from_inputs(
+    let (category_brands, tie_warning) = CategoryBrandSummary::from_inputs(
         &inputs.sales,
         &inputs.app_upload,
         &inputs.dig_upload,
@@ -58,7 +58,7 @@ pub(crate) fn generate_with_inputs(
 
     build_summary_sheet(&mut workbook, &styles, &metrics)?;
     build_category_brand_sheet(&mut workbook, &styles, &category_brands)?;
-    let mut warnings: Vec<String> = [metrics.duplicate_warning(), datasets.warning()]
+    let mut warnings: Vec<String> = [metrics.duplicate_warning(), tie_warning, datasets.warning()]
         .into_iter()
         .flatten()
         .collect();
@@ -1669,7 +1669,7 @@ mod status_tests {
         ]]);
         let uploads = CurrentUploads::from_sheets(&app_upload, &dig_upload).unwrap();
         let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
-        let summary = CategoryBrandSummary::from_inputs(
+        let (summary, _) = CategoryBrandSummary::from_inputs(
             &sales,
             &app_upload,
             &dig_upload,
@@ -1866,5 +1866,34 @@ mod status_tests {
         assert_eq!(sheet.get_value((8, 19)), Some(&Data::Float(0.02)));
         assert_eq!(sheet.get_value((9, 2)), Some(&Data::Float(0.02)));
         assert_eq!(sheet.get_value((9, 6)), Some(&Data::Float(0.02)));
+    }
+
+    /// 100 元与 40 元先舍入成 0.01 和 0.00，除以全年 0.02，回款率是 50%，不是 140/150。
+    #[test]
+    fn closing_rate_divides_already_rounded_wan() {
+        let row = |cells: &[&str]| -> Vec<Data> {
+            cells
+                .iter()
+                .map(|cell| Data::String((*cell).into()))
+                .collect()
+        };
+        let sales = SheetData::new(vec![
+            row(&["财务大类", "品牌", "补贴额", "数量", "备注", "单据日期"]),
+            row(&["冰箱", "海尔", "100", "1", "已回款", "2026-03-01"]),
+            row(&["冰箱", "海尔", "40", "1", "审核通过未回款", "2026-12-02"]),
+            row(&["冰箱", "海尔", "10", "1", "待审核", "2026-12-03"]),
+        ]);
+        let summary = ClosingSummary::from_sales(&sales).unwrap();
+        let path = crate::test_support::unique_temp_path("closing-rate").with_extension("xlsx");
+        let mut wb = Workbook::new();
+        build_closing_sheet(&mut wb, &StylePool::default(), &summary).unwrap();
+        wb.save(&path).unwrap();
+        let mut book = calamine::open_workbook_auto(&path).unwrap();
+        let sheet = calamine::Reader::worksheet_range(&mut book, "国补收尾工作表").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(sheet.get_value((6, 6)), Some(&Data::Float(0.02)));
+        assert_eq!(sheet.get_value((6, 8)), Some(&Data::Float(0.01)));
+        assert_eq!(sheet.get_value((6, 11)), Some(&Data::Float(0.0)));
+        assert_eq!(sheet.get_value((6, 10)), Some(&Data::Float(0.5)));
     }
 }

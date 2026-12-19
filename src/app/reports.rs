@@ -9,7 +9,7 @@ use crate::io::{
 use crate::model::ProcessError;
 use crate::reporting::{data::CommonInputs, finance_wb, ledger::LedgerBatch, summary_wb};
 
-pub(super) fn run_all(input: &Path, cleaned: &Path) -> bool {
+pub(super) fn run_all(input: &Path, cleaned: &Path, cleaning_ok: bool) -> bool {
     let output = match sibling_output_dir(input, REPORT_DIR) {
         Ok(dir) => dir,
         Err(error) => {
@@ -17,8 +17,9 @@ pub(super) fn run_all(input: &Path, cleaned: &Path) -> bool {
             return false;
         }
     };
-    let common_inputs = OnceCell::new();
     let mut all_ok = true;
+    // 明细不是同一批时不重写，避免盖掉上一份完整工作簿。只在真正加载时创建缓存。
+    let common_inputs = cleaning_ok.then(OnceCell::new);
     for (stem, generator) in [
         (
             "国补上传情况汇总",
@@ -27,6 +28,10 @@ pub(super) fn run_all(input: &Path, cleaned: &Path) -> bool {
         ),
         ("26年国补门店财务统筹表", finance_wb::generate_with_inputs),
     ] {
+        let Some(common_inputs) = &common_inputs else {
+            println!("[{stem}] 清洗未全部成功，保留已有报表。");
+            continue;
+        };
         all_ok &= attempt(input, &output, stem, |path| {
             let inputs = common_inputs
                 .get_or_init(|| CommonInputs::load(cleaned))
@@ -123,7 +128,7 @@ mod tests {
         }
         crate::reporting::reader::take_read_paths();
         // Tables parse, but missing business fields make both renderers fail independently.
-        assert!(!run_all(&input, &cleaned));
+        assert!(!run_all(&input, &cleaned, true));
         let paths = crate::reporting::reader::take_read_paths();
         assert_eq!(paths.len(), 7);
         for name in names {
@@ -158,13 +163,43 @@ mod tests {
         }
         invoices.save(input.join("发票_20260201.xlsx")).unwrap();
         // 缺少清洗明细和家电原始补贴明细，各自报错，数码台账照常发布。
-        assert!(!run_all(&input, &root.join("国补明细")));
+        assert!(!run_all(&input, &root.join("国补明细"), true));
         assert_eq!(
             std::fs::read(reports.join("家电台账.xlsx")).unwrap(),
             b"old ledger"
         );
         assert!(reports.join("数码台账.xlsx").is_file());
         assert_eq!(std::fs::read_dir(&reports).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incomplete_clean_does_not_reread_or_replace_detail_workbooks() {
+        let root = unique_temp_path("report-skip-clean");
+        let input = root.join("raw");
+        let cleaned = root.join("国补明细");
+        let reports = root.join(REPORT_DIR);
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::create_dir(&cleaned).unwrap();
+        std::fs::create_dir(&reports).unwrap();
+        for name in [
+            "销售用券情况统计.xlsx",
+            "已上传家电电脑.xlsx",
+            "已上传数码.xlsx",
+            "发票明细.xlsx",
+            "回款明细家电电脑.xlsx",
+            "回款明细数码.xlsx",
+        ] {
+            let mut book = rust_xlsxwriter::Workbook::new();
+            book.add_worksheet().write_string(0, 0, "商户号").unwrap();
+            book.save(cleaned.join(name)).unwrap();
+        }
+        let summary = reports.join("国补上传情况汇总.xlsx");
+        std::fs::write(&summary, b"old summary").unwrap();
+        crate::reporting::reader::take_read_paths();
+        assert!(!run_all(&input, &cleaned, false));
+        assert!(crate::reporting::reader::take_read_paths().is_empty());
+        assert_eq!(std::fs::read(&summary).unwrap(), b"old summary");
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -347,7 +347,8 @@ fn real_dataset_invariants() {
         assert!(red.is_empty() || !row[25].to_string().is_empty());
     }
 
-    // 银联明细的目标路径被目录占用，财务统筹读取失败，汇总仍成功。
+    // 银联清洗失败时，两份依赖明细的工作簿都不重写。
+    let summary_before = std::fs::read(&wb1_path).unwrap();
     let finance_before = std::fs::read(&wb2_path).unwrap();
     let unionpay = cleaned.join("银联交易明细门店.xlsx");
     let saved_unionpay = cleaned.join("saved-unionpay.xlsx");
@@ -357,13 +358,20 @@ fn real_dataset_invariants() {
     let log = String::from_utf8_lossy(&result.stdout);
     assert!(!result.status.success());
     assert!(log.contains("成功 7，失败 1"), "{log}");
-    assert!(log.contains("[国补上传情况汇总] 报表成功"), "{log}");
-    assert!(log.contains("[26年国补门店财务统筹表] 报表失败"), "{log}");
+    assert!(
+        log.contains("[国补上传情况汇总] 清洗未全部成功，保留已有报表。"),
+        "{log}"
+    );
+    assert!(
+        log.contains("[26年国补门店财务统筹表] 清洗未全部成功，保留已有报表。"),
+        "{log}"
+    );
+    assert_eq!(std::fs::read(&wb1_path).unwrap(), summary_before);
     assert_eq!(std::fs::read(&wb2_path).unwrap(), finance_before);
     std::fs::remove_dir(&unionpay).unwrap();
     std::fs::rename(&saved_unionpay, &unionpay).unwrap();
 
-    // 缺少原始发票时，两份工作簿仍可使用上次清洗的明细。
+    // 缺少原始发票时销售用券清洗失败，两份工作簿保持上次发布的文件。
     let invoice = cleaned.join("发票明细.xlsx");
     let invoice_before = std::fs::read(&invoice).unwrap();
     let coupons = cleaned.join("销售用券情况统计.xlsx");
@@ -378,8 +386,14 @@ fn real_dataset_invariants() {
     let log = String::from_utf8_lossy(&result.stdout);
     assert!(!result.status.success());
     assert!(log.contains("[销售用券情况统计] 处理失败"), "{log}");
-    assert!(log.contains("[国补上传情况汇总] 报表成功"), "{log}");
-    assert!(log.contains("[26年国补门店财务统筹表] 报表成功"), "{log}");
+    assert!(
+        log.contains("[国补上传情况汇总] 清洗未全部成功，保留已有报表。"),
+        "{log}"
+    );
+    assert!(
+        log.contains("[26年国补门店财务统筹表] 清洗未全部成功，保留已有报表。"),
+        "{log}"
+    );
     // 两份台账都依赖原始发票：缺少发票时均失败并保留旧文件。
     assert!(log.contains("[家电台账] 报表失败"), "{log}");
     assert!(log.contains("[数码台账] 报表失败"), "{log}");

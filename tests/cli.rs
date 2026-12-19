@@ -169,11 +169,10 @@ fn cli_runs_all_categories_without_menu_and_publishes_to_detail_dir() {
     assert_eq!(std::fs::read_dir(base.join("国补明细")).unwrap().count(), 3);
     assert_eq!(std::fs::read(&stale).unwrap(), b"stale invoice");
     for title in ["国补上传情况汇总", "26年国补门店财务统筹表"] {
-        let error = output
-            .lines()
-            .find(|line| line.starts_with(&format!("[{title}] 报表失败")))
-            .unwrap_or_else(|| panic!("{output}"));
-        assert!(error.contains("销售用券情况统计.xlsx"), "{error}");
+        assert!(
+            output.contains(&format!("[{title}] 清洗未全部成功，保留已有报表。")),
+            "{output}"
+        );
     }
     for name in [
         "国补上传情况汇总.xlsx",
