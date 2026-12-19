@@ -107,7 +107,8 @@ fn real_dataset_invariants() {
             "审核失败明细",
             "异常回款明细",
             "异常发票明细",
-            "国补发生情况"
+            "国补发生情况",
+            "国补收尾工作表"
         ]
     );
 
@@ -175,10 +176,7 @@ fn real_dataset_invariants() {
         Data::Empty => 0.0,
         other => other.as_f64().unwrap(),
     };
-    let named = |cell: &Data| match cell {
-        Data::String(text) if !text.is_empty() => true,
-        _ => false,
-    };
+    let named = |cell: &Data| matches!(cell, Data::String(text) if !text.is_empty());
     let mut digital_rows = 0usize;
     let data_rows: Vec<_> = r_cat.rows().skip(5).collect();
     let (last, body) = data_rows.split_last().unwrap();

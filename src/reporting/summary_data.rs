@@ -597,6 +597,194 @@ impl CategoryBrandSummary {
     }
 }
 
+/// 国补收尾工作表的一格金额和台数。
+#[derive(Clone, Copy, Default)]
+struct AmountCount {
+    amount: Decimal,
+    count: i64,
+}
+
+impl AmountCount {
+    fn add(self, amount: Decimal, count: i64) -> Self {
+        Self {
+            amount: self.amount + amount,
+            count: self.count + count,
+        }
+    }
+}
+
+/// 一个财务大类或品牌的收尾指标。槽位依次为 1–11 月、12 月、全年、已回款、审核通过未回款、待审核、审核失败、未上传。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ClosingMetrics {
+    slots: [AmountCount; 8],
+}
+
+impl ClosingMetrics {
+    pub(crate) fn add(self, other: Self) -> Self {
+        let mut slots = self.slots;
+        for (slot, other) in slots.iter_mut().zip(other.slots) {
+            *slot = slot.add(other.amount, other.count);
+        }
+        Self { slots }
+    }
+
+    /// 国补发生额：1–11 月、12 月、全年。月份只看单据日期，不限年份。
+    fn add_occurrence(&mut self, month: Option<u32>, amount: Decimal, count: i64) {
+        self.slots[2] = self.slots[2].add(amount, count);
+        match month {
+            Some(12) => self.slots[1] = self.slots[1].add(amount, count),
+            Some(1..=11) => self.slots[0] = self.slots[0].add(amount, count),
+            _ => {}
+        }
+    }
+
+    fn add_status(&mut self, status: usize, amount: Decimal, count: i64) {
+        self.slots[status] = self.slots[status].add(amount, count);
+    }
+
+    /// 金额与台数：1–11 月、12 月、全年、已回款、审核通过未回款、待审核、审核失败、未上传、小计。
+    pub fn pairs(self) -> [(Decimal, i64); 9] {
+        let subtotal = self.slots[4..]
+            .iter()
+            .fold(AmountCount::default(), |sum, slot| {
+                sum.add(slot.amount, slot.count)
+            });
+        let mut pairs = [(Decimal::ZERO, 0); 9];
+        for (pair, slot) in pairs.iter_mut().zip(self.slots) {
+            *pair = (slot.amount, slot.count);
+        }
+        pairs[8] = (subtotal.amount, subtotal.count);
+        pairs
+    }
+
+    /// （已回款 + 审核通过未回款）/ 全年发生额。全年金额为 0 时为 0。表内回款率用已舍入万元，不调用本方法。
+    #[cfg(test)]
+    fn collection_rate(self) -> f64 {
+        div_pct(
+            self.slots[3].amount + self.slots[4].amount,
+            self.slots[2].amount,
+        )
+    }
+}
+
+pub(crate) struct ClosingBrand {
+    brand: String,
+    metrics: ClosingMetrics,
+}
+
+impl ClosingBrand {
+    pub fn brand(&self) -> &str {
+        &self.brand
+    }
+
+    pub fn metrics(&self) -> ClosingMetrics {
+        self.metrics
+    }
+}
+
+pub(crate) struct ClosingCategory {
+    category: String,
+    brands: Vec<ClosingBrand>,
+}
+
+impl ClosingCategory {
+    pub fn category(&self) -> &str {
+        &self.category
+    }
+
+    pub fn brands(&self) -> &[ClosingBrand] {
+        &self.brands
+    }
+
+    pub fn totals(&self) -> ClosingMetrics {
+        self.brands
+            .iter()
+            .fold(ClosingMetrics::default(), |sum, brand| {
+                sum.add(brand.metrics)
+            })
+    }
+}
+
+/// 国补收尾工作表：销售用券按财务大类、品牌汇总。排序与品类品牌汇总相同。
+pub(crate) struct ClosingSummary {
+    groups: Vec<ClosingCategory>,
+}
+
+impl ClosingSummary {
+    /// 报表规则第4.7节。
+    pub fn from_sales(sales: &SheetData) -> Result<Self, String> {
+        let h = &sales.header;
+        let cat_idx = h.require("财务大类", "销售用券情况统计.xlsx")?;
+        let brand_idx = h.require("品牌", "销售用券情况统计.xlsx")?;
+        let sub_idx = h.require("补贴额", "销售用券情况统计.xlsx")?;
+        let qty_idx = h.require("数量", "销售用券情况统计.xlsx")?;
+        let remark_idx = h.require("备注", "销售用券情况统计.xlsx")?;
+        let date_idx = h.require("单据日期", "销售用券情况统计.xlsx")?;
+        let mut categories: BTreeMap<String, BTreeMap<String, ClosingMetrics>> = BTreeMap::new();
+        for row in &sales[1..] {
+            let remark = cell_to_string(row.get(remark_idx).unwrap_or(&Data::Empty));
+            let cat = cell_to_string(row.get(cat_idx).unwrap_or(&Data::Empty));
+            let brand = cell_to_string(row.get(brand_idx).unwrap_or(&Data::Empty));
+            let metrics = categories.entry(cat).or_default().entry(brand).or_default();
+            let amount =
+                cell_to_decimal(row.get(sub_idx).unwrap_or(&Data::Empty)).unwrap_or(Decimal::ZERO);
+            let count = cell_to_decimal(row.get(qty_idx).unwrap_or(&Data::Empty))
+                .and_then(|value| value.to_i64())
+                .unwrap_or(0);
+            let month = parse_cell_datetime(row.get(date_idx).unwrap_or(&Data::Empty))
+                .map(|date| date.month());
+            // 发生额是该月全部明细，含退货正负相抵，不按备注筛选。
+            metrics.add_occurrence(month, amount, count);
+            if let Some(status) = match remark.as_str() {
+                "已回款" => Some(3),
+                "审核通过未回款" => Some(4),
+                "待审核" => Some(5),
+                "审核失败" => Some(6),
+                "未上传" => Some(7),
+                _ => None,
+            } {
+                metrics.add_status(status, amount, count);
+            }
+        }
+        Ok(Self::finalize(categories))
+    }
+
+    fn finalize(categories: BTreeMap<String, BTreeMap<String, ClosingMetrics>>) -> Self {
+        let mut groups: Vec<_> = categories
+            .into_iter()
+            .map(|(category, brands)| {
+                let standard_brands = STD_CATEGORIES
+                    .iter()
+                    .find(|(name, _)| *name == category)
+                    .map(|(_, brands)| *brands)
+                    .unwrap_or_default();
+                let mut brands: Vec<_> = brands
+                    .into_iter()
+                    .map(|(brand, metrics)| ClosingBrand { brand, metrics })
+                    .collect();
+                brands.sort_by_key(|brand| {
+                    standard_brands
+                        .iter()
+                        .position(|name| *name == brand.brand)
+                        .unwrap_or(usize::MAX)
+                });
+                ClosingCategory { category, brands }
+            })
+            .collect();
+        groups.sort_by_key(|group| {
+            STD_CATEGORIES
+                .iter()
+                .position(|(name, _)| *name == group.category)
+                .unwrap_or(usize::MAX)
+        });
+        Self { groups }
+    }
+
+    pub fn categories(&self) -> &[ClosingCategory] {
+        &self.groups
+    }
+}
+
 /// 报表规则第4.6节：固定品牌组（表头、清洗后品牌、财务大类限制），按展示顺序排列。
 const OCCURRENCE_GROUPS: [(&str, &str, Option<&str>); 13] = [
     ("海尔系", "海尔", None),
@@ -1675,6 +1863,136 @@ mod tests {
         assert_eq!(
             index.warning("发票商品名称索引").as_deref(),
             Some("发票商品名称索引：1 个键对应多条内容不同的记录，已按未命中处理（INV1）")
+        );
+    }
+
+    /// 报表规则第4.7节：发生额按单据日期汇总全部明细，含退货；状态列只计五种备注；无日期只进全年。
+    #[test]
+    fn closing_summary_splits_december_and_keeps_status_identity() {
+        let sheet = |rows: &[&[&str]]| {
+            let width = rows[0].len();
+            SheetData::new(
+                rows.iter()
+                    .map(|row| {
+                        let mut cells: Vec<_> = row
+                            .iter()
+                            .map(|value| Data::String((*value).into()))
+                            .collect();
+                        cells.resize(width, Data::String(String::new()));
+                        cells
+                    })
+                    .collect(),
+            )
+        };
+        let input = sheet(&[
+            &["财务大类", "品牌", "补贴额", "数量", "备注", "单据日期"],
+            &["冰箱", "海尔", "100", "1", "已回款", "2026-03-01"],
+            &["冰箱", "海尔", "40", "1", "审核通过未回款", "2026-12-02"],
+            &["冰箱", "海尔", "10", "1", "待审核", "2026-12-03"],
+            &["冰箱", "海信", "20", "1", "审核失败", "2026-01-05"],
+            &["冰箱", "海信", "5", "1", "未上传", ""],
+            &["空调", "格力", "30", "1", "退货-原单", "2026-12-01"],
+            &["彩电", "创维", "7", "1", "其他", "2026-06-01"],
+            &["数码", "华为", "8", "1", "已回款", "2026-11-01"],
+            &["数码", "小米", "2", "1", "未上传", "2026-12-01"],
+        ]);
+        let summary = ClosingSummary::from_sales(&input).unwrap();
+        let names: Vec<_> = summary
+            .categories()
+            .iter()
+            .map(|group| group.category())
+            .collect();
+        assert_eq!(names, ["冰箱", "彩电", "空调", "数码"]);
+        let metrics = |category: &str, brand: &str| {
+            summary
+                .categories()
+                .iter()
+                .find(|group| group.category() == category)
+                .unwrap()
+                .brands()
+                .iter()
+                .find(|item| item.brand() == brand)
+                .unwrap()
+                .metrics()
+        };
+        let yuan = |amount: i64, count: i64| (Decimal::from(amount), count);
+        assert_eq!(
+            metrics("冰箱", "海尔").pairs(),
+            [
+                yuan(100, 1),
+                yuan(50, 2),
+                yuan(150, 3),
+                yuan(100, 1),
+                yuan(40, 1),
+                yuan(10, 1),
+                yuan(0, 0),
+                yuan(0, 0),
+                yuan(50, 2),
+            ]
+        );
+        assert!((metrics("冰箱", "海尔").collection_rate() - 140.0 / 150.0).abs() < 1e-12);
+        assert_eq!(
+            metrics("冰箱", "海信").pairs(),
+            [
+                yuan(20, 1),
+                yuan(0, 0),
+                yuan(25, 2),
+                yuan(0, 0),
+                yuan(0, 0),
+                yuan(0, 0),
+                yuan(20, 1),
+                yuan(5, 1),
+                yuan(25, 2),
+            ]
+        );
+        // 其他备注计入 6 月发生额，不计入状态。
+        assert_eq!(
+            metrics("彩电", "创维").pairs(),
+            [
+                yuan(7, 1),
+                yuan(0, 0),
+                yuan(7, 1),
+                yuan(0, 0),
+                yuan(0, 0),
+                yuan(0, 0),
+                yuan(0, 0),
+                yuan(0, 0),
+                yuan(0, 0),
+            ]
+        );
+        // 12 月退货只计入 12 月发生额和全年，不计入回款或未回款。
+        assert_eq!(
+            metrics("空调", "格力").pairs(),
+            [
+                yuan(0, 0),
+                yuan(30, 1),
+                yuan(30, 1),
+                yuan(0, 0),
+                yuan(0, 0),
+                yuan(0, 0),
+                yuan(0, 0),
+                yuan(0, 0),
+                yuan(0, 0),
+            ]
+        );
+        let fridge = summary.categories()[0].totals();
+        assert_eq!(fridge.pairs()[2], yuan(175, 5));
+        assert_eq!(fridge.pairs()[8], yuan(75, 4));
+        assert!((fridge.collection_rate() - 0.8).abs() < 1e-12);
+        let digital = summary.categories()[3].totals();
+        assert_eq!(
+            digital.pairs(),
+            [
+                yuan(8, 1),
+                yuan(2, 1),
+                yuan(10, 2),
+                yuan(8, 1),
+                yuan(0, 0),
+                yuan(0, 0),
+                yuan(0, 0),
+                yuan(2, 1),
+                yuan(2, 1),
+            ]
         );
     }
 }

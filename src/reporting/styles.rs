@@ -46,6 +46,7 @@ pub(crate) struct StylePool {
     pub(crate) subtotal_text_right: Format,
     pub(crate) subtotal_int_count: Format,
     pub(crate) subtotal_money: Format,
+    pub(crate) subtotal_percent: Format,
 
     pub(crate) date: Format,
     pub(crate) datetime: Format,
@@ -139,6 +140,7 @@ impl Default for StylePool {
             .set_bold()
             .set_background_color(subtotal_bg);
         let subtotal_money = money.clone().set_bold().set_background_color(subtotal_bg);
+        let subtotal_percent = percent.clone().set_bold().set_background_color(subtotal_bg);
 
         let date = base
             .clone()
@@ -178,6 +180,7 @@ impl Default for StylePool {
             subtotal_text_right,
             subtotal_int_count,
             subtotal_money,
+            subtotal_percent,
             date,
             datetime,
             normal_cells,

@@ -41,7 +41,7 @@
 - 财务统筹最终匹配 → `TransactionReconciler` (`src/reporting/reconciler.rs`)
 - 报表业务键冲突与告警 → `UniqueIndex` (`src/reporting/unique_index.rs`)
 - 已上传明细字段访问与去重（汇总按 UUID 和状态、财务统筹按参考号取最新候选）→ `UploadSheet` (`src/reporting/data.rs`)
-- 汇总指标、异常明细 → `src/reporting/summary_data.rs`
+- 汇总指标、异常明细、国补收尾工作表 → `src/reporting/summary_data.rs`
 - 工作表排版 → `ReportSheetBuilder`; 写出错误 → `ReportError` (`src/reporting/excel.rs`)
 
 ## 执行与共享
