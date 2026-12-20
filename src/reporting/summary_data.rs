@@ -402,7 +402,22 @@ fn brand_rank(category: &str, brand: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// 品类品牌汇总：聚合、业务排序与五组指标投影由同一 module 拥有。
+fn sort_category_groups<V>(
+    categories: BTreeMap<String, BTreeMap<String, V>>,
+) -> Vec<(String, Vec<(String, V)>)> {
+    let mut groups: Vec<_> = categories
+        .into_iter()
+        .map(|(category, brands)| {
+            let mut brands: Vec<_> = brands.into_iter().collect();
+            brands.sort_by_key(|(brand, _)| brand_rank(&category, brand));
+            (category, brands)
+        })
+        .collect();
+    groups.sort_by_key(|(category, _)| category_rank(category));
+    groups
+}
+
+/// 品类品牌汇总：聚合、业务排序与六组指标投影（展示五组）由同一 module 拥有。
 /// Excel 格式、单位换算与大类合并由渲染负责。
 pub(crate) struct CategoryBrandSummary {
     groups: Vec<CategorySummary>,
@@ -481,18 +496,16 @@ impl CategoryBrandSummary {
     }
 
     fn finalize(categories: BTreeMap<String, BTreeMap<String, BrandTotals>>) -> Self {
-        let mut groups: Vec<_> = categories
+        let groups = sort_category_groups(categories)
             .into_iter()
-            .map(|(category, brands)| {
-                let mut brands: Vec<_> = brands
+            .map(|(category, brands)| CategorySummary {
+                category,
+                brands: brands
                     .into_iter()
                     .map(|(brand, totals)| BrandSummary { brand, totals })
-                    .collect();
-                brands.sort_by_key(|brand| brand_rank(&category, &brand.brand));
-                CategorySummary { category, brands }
+                    .collect(),
             })
             .collect();
-        groups.sort_by_key(|group| category_rank(&group.category));
         Self { groups }
     }
 
@@ -607,7 +620,15 @@ fn classify_uploads(
             item.reference.clone(),
             (item.status.clone(), item.subsidy, item.submit.date()),
         );
-        first_row.entry(item.reference.as_str()).or_insert(item);
+        // 同为 None 时，只要并列组里有无法解析的提交时间就保留它，避免告警依赖行顺序。
+        first_row
+            .entry(item.reference.as_str())
+            .and_modify(|chosen| {
+                if matches!(item.submit, SubmitTime::Unparsed) {
+                    *chosen = item;
+                }
+            })
+            .or_insert(item);
     }
     for (reference, row) in &first_row {
         if identity.get(reference).is_some() {
@@ -941,18 +962,16 @@ impl ClosingSummary {
     }
 
     fn finalize(categories: BTreeMap<String, BTreeMap<String, ClosingMetrics>>) -> Self {
-        let mut groups: Vec<_> = categories
+        let groups = sort_category_groups(categories)
             .into_iter()
-            .map(|(category, brands)| {
-                let mut brands: Vec<_> = brands
+            .map(|(category, brands)| ClosingCategory {
+                category,
+                brands: brands
                     .into_iter()
                     .map(|(brand, metrics)| ClosingBrand { brand, metrics })
-                    .collect();
-                brands.sort_by_key(|brand| brand_rank(&category, &brand.brand));
-                ClosingCategory { category, brands }
+                    .collect(),
             })
             .collect();
-        groups.sort_by_key(|group| category_rank(&group.category));
         Self { groups }
     }
 
@@ -1048,11 +1067,42 @@ fn build_invoice_name_index(invoices: &SheetData) -> Result<UniqueIndex<String>,
     Ok(index)
 }
 
+#[derive(Default)]
 pub(crate) struct AnomalyColors {
     pub app_pink: HashSet<u32>,
     pub dig_pink: HashSet<u32>,
     pub invoice_yellow: HashSet<u32>,
     pub invoice_pink: HashSet<u32>,
+}
+
+impl AnomalyColors {
+    /// 记录已清洗表的异常底色行号（Excel 1 基，第 1 行为表头）。
+    pub(crate) fn record_table(
+        &mut self,
+        category: crate::jobs::Category,
+        table: &crate::model::Table,
+    ) {
+        use crate::jobs::Category;
+        use crate::model::Fill;
+        for (index, row) in table.rows.iter().enumerate() {
+            let excel_row = index as u32 + 2;
+            match (category, row.fill) {
+                (Category::RefundAppliance, Some(Fill::Pink)) => {
+                    self.app_pink.insert(excel_row);
+                }
+                (Category::RefundDigital, Some(Fill::Pink)) => {
+                    self.dig_pink.insert(excel_row);
+                }
+                (Category::Invoice, Some(Fill::Yellow)) => {
+                    self.invoice_yellow.insert(excel_row);
+                }
+                (Category::Invoice, Some(Fill::Pink)) => {
+                    self.invoice_pink.insert(excel_row);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// 已选列、已排序的明细区块（报表规则第4.3–4.5节）：渲染只按表头写列并逐行写入，
@@ -1893,11 +1943,11 @@ mod tests {
             ]
         };
         let uploads = SheetData::new(vec![
-            header,
+            header.clone(),
             row("U1", "BAD", "2026年12月18日", 100),
             row("U2", "BLANK", "", 50),
         ]);
-        let empty = SheetData::new(vec![uploads[0].clone()]);
+        let empty = SheetData::new(vec![header.clone()]);
         let invoices = SheetData::new(vec![vec![text("数电发票号码"), text("大类"), text("品牌")]]);
         let current = CurrentUploads::from_sheets(&empty, &uploads).unwrap();
         let (summary, _, warnings) = summaries(
@@ -1914,6 +1964,35 @@ mod tests {
             warnings,
             vec![
                 "提交时间：1 条记录无法解析，未计入昨日上传、今日上传和本月单月累计上传（BAD）"
+                    .to_string()
+            ]
+        );
+
+        // 空参考号写“空参考号”；超过 5 条时只列前 5 个；并列 Blank 与 Unparsed 不依赖行顺序。
+        let many_uploads = SheetData::new(vec![
+            header.clone(),
+            row("U0", "", "坏日期0", 10),
+            row("U1", "TIE", "", 20),
+            row("U2", "TIE", "坏日期TIE", 20),
+            row("U3", "B1", "坏日期1", 10),
+            row("U4", "B2", "坏日期2", 10),
+            row("U5", "B3", "坏日期3", 10),
+            row("U6", "B4", "坏日期4", 10),
+        ]);
+        let current = CurrentUploads::from_sheets(&empty, &many_uploads).unwrap();
+        let (_, _, warnings) = summaries(
+            &sales,
+            &empty,
+            &many_uploads,
+            &current,
+            &invoices,
+            NaiveDate::from_ymd_opt(2026, 12, 19).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            warnings,
+            vec![
+                "提交时间：6 条记录无法解析，未计入昨日上传、今日上传和本月单月累计上传（前5个：空参考号、B1、B2、B3、B4）"
                     .to_string()
             ]
         );

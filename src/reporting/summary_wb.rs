@@ -3,7 +3,6 @@ use rust_xlsxwriter::{Format, Workbook, Worksheet};
 use std::path::Path;
 
 use super::excel::{ReportError, ReportSheetBuilder};
-use super::reader::{get_colored_row_indices, get_colored_row_indices_multi};
 use super::styles::StylePool;
 
 use super::data::{CommonInputs, ReportColumn};
@@ -13,28 +12,22 @@ use super::summary_data::{
 };
 
 /// Generate Workbook 1: 国补上传情况汇总.xlsx (7 Sheets)
-pub fn generate_summary_workbook(input_dir: &Path, output_path: &Path) -> Result<(), String> {
+#[cfg(test)]
+pub(crate) fn generate_summary_workbook(
+    input_dir: &Path,
+    output_path: &Path,
+) -> Result<(), String> {
     let inputs = CommonInputs::load(input_dir)?;
-    generate_with_inputs(input_dir, output_path, &inputs).map(|_| ())
+    generate_with_inputs(output_path, &inputs, &AnomalyColors::default()).map(|_| ())
 }
 
 pub(crate) fn generate_with_inputs(
-    input_dir: &Path,
     output_path: &Path,
     inputs: &CommonInputs,
+    colors: &AnomalyColors,
 ) -> Result<Vec<String>, String> {
     let mut workbook = Workbook::new();
     let styles = StylePool::default();
-
-    let refund_pink = |name: &str| get_colored_row_indices(&input_dir.join(name), "FFFFC7CE");
-    let mut inv_colors =
-        get_colored_row_indices_multi(&input_dir.join("发票明细.xlsx"), &["FFFFEB9C", "FFFFC7CE"])?;
-    let colors = AnomalyColors {
-        app_pink: refund_pink("回款明细家电电脑.xlsx")?,
-        dig_pink: refund_pink("回款明细数码.xlsx")?,
-        invoice_yellow: inv_colors.remove("FFFFEB9C").unwrap_or_default(),
-        invoice_pink: inv_colors.remove("FFFFC7CE").unwrap_or_default(),
-    };
 
     let uploads = CurrentUploads::from_sheets(&inputs.app_upload, &inputs.dig_upload)?;
     let metrics = SummaryMetrics::calculate_with_uploads(
@@ -53,7 +46,7 @@ pub(crate) fn generate_with_inputs(
         today,
     )?;
     let occurrence = BrandOccurrence::from_sales(&inputs.sales)?;
-    let datasets = AnomalyDatasets::extract_with_uploads(inputs, &colors, &uploads)?;
+    let datasets = AnomalyDatasets::extract_with_uploads(inputs, colors, &uploads)?;
 
     build_summary_sheet(&mut workbook, &styles, &metrics)?;
     build_category_brand_sheet(&mut workbook, &styles, &category_brands)?;
@@ -215,51 +208,135 @@ impl ShownWan {
     }
 }
 
-/// 品类品牌汇总的一列显示值。金额已是万元；`blank` 表示原始金额和数量都为 0。
+/// 品类品牌汇总与收尾表共用的显示行：金额已换算为万元，`blank` 表示原始金额和数量都为 0。
 #[derive(Clone, Copy)]
-struct BrandCell {
-    wan: Decimal,
-    count: i64,
-    blank: bool,
+struct PairCells<const N: usize> {
+    amounts: [Decimal; N],
+    counts: [i64; N],
+    blank: [bool; N],
+}
+
+impl<const N: usize> PairCells<N> {
+    fn zero() -> Self {
+        Self {
+            amounts: [Decimal::ZERO; N],
+            counts: [0; N],
+            blank: [true; N],
+        }
+    }
+
+    fn set(&mut self, index: usize, amount: Decimal, count: i64) {
+        self.counts[index] = count;
+        self.blank[index] = amount.is_zero() && count == 0;
+        if !self.blank[index] {
+            self.amounts[index] = to_wan(amount);
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        for index in 0..N {
+            self.amounts[index] += other.amounts[index];
+            self.counts[index] += other.counts[index];
+        }
+    }
+
+    fn finish(&mut self) {
+        for index in 0..N {
+            self.blank[index] = self.amounts[index].is_zero() && self.counts[index] == 0;
+        }
+    }
+
+    fn write_pairs(
+        &self,
+        ws: &mut Worksheet,
+        row: u32,
+        cols: [u16; N],
+        money: &Format,
+        count: &Format,
+        blank: &Format,
+    ) -> Result<(), ReportError> {
+        for (col, index) in cols.into_iter().zip(0..N) {
+            if self.blank[index] {
+                ws.write_blank(row, col, blank)?;
+                ws.write_blank(row, col + 1, blank)?;
+            } else {
+                ws.write_with_format(row, col, self.amounts[index], money)?;
+                ws.write_number_with_format(row, col + 1, self.counts[index] as f64, count)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 报表规则第4.2.1/4.7.1节：数码单行合并 A:B，空大类不附总计，其余大类后附总计并纵向合并 A 列，末行写全表总计。
+fn write_category_table<'a, const N: usize, B>(
+    ws: &mut Worksheet,
+    mut row_idx: u32,
+    s: &StylePool,
+    groups: impl IntoIterator<Item = (&'a str, PairCells<N>, Vec<(&'a str, B)>)>,
+    show_brand: impl Fn(B) -> PairCells<N>,
+    write_row: impl Fn(&mut Worksheet, u32, PairCells<N>, bool) -> Result<(), ReportError>,
+) -> Result<(), ReportError> {
+    let mut grand = PairCells::zero();
+    for (cat, digital_row, brands) in groups {
+        if cat == "数码" {
+            grand.add(digital_row);
+            ws.set_row_height(row_idx, 22.0)?;
+            ws.merge_range(row_idx, 0, row_idx, 1, cat, &s.subtotal_text_center)?;
+            write_row(ws, row_idx, digital_row, true)?;
+            row_idx += 1;
+            continue;
+        }
+        let start_row = row_idx;
+        let mut category = PairCells::zero();
+        for (brand, metrics) in brands {
+            let shown = show_brand(metrics);
+            category.add(shown);
+            grand.add(shown);
+            ws.set_row_height(row_idx, 22.0)?;
+            ws.write_string_with_format(row_idx, 0, cat, &s.text_center)?;
+            ws.write_string_with_format(row_idx, 1, brand, &s.text_left)?;
+            write_row(ws, row_idx, shown, false)?;
+            row_idx += 1;
+        }
+        // 空财务大类只有未匹配行，不再加一行与它相同的总计。
+        if cat.is_empty() {
+            if row_idx > start_row + 1 {
+                ws.merge_range(start_row, 0, row_idx - 1, 0, cat, &s.text_center)?;
+            }
+            continue;
+        }
+        category.finish();
+        ws.set_row_height(row_idx, 22.0)?;
+        ws.write_string_with_format(row_idx, 0, cat, &s.text_center)?;
+        ws.write_string_with_format(row_idx, 1, "总计", &s.tip_row)?;
+        write_row(ws, row_idx, category, true)?;
+        let end_row = row_idx;
+        row_idx += 1;
+        if end_row > start_row {
+            ws.merge_range(start_row, 0, end_row, 0, cat, &s.text_center)?;
+        }
+    }
+    grand.finish();
+    ws.set_row_height(row_idx, 22.0)?;
+    ws.merge_range(row_idx, 0, row_idx, 1, "总计", &s.subtotal_text_center)?;
+    write_row(ws, row_idx, grand, true)
 }
 
 const BRAND_SHOWN: usize = 5;
+const BRAND_PAIR_COLS: [u16; BRAND_SHOWN] = [2, 4, 6, 8, 10];
 
-fn brand_columns(statuses: [(Decimal, i64); 6]) -> [BrandCell; BRAND_SHOWN] {
-    let mut columns = SUMMARY_STATUSES
+fn brand_columns(statuses: [(Decimal, i64); 6]) -> PairCells<BRAND_SHOWN> {
+    let mut row = PairCells::zero();
+    for (index, (_, (amt, cnt))) in SUMMARY_STATUSES
         .into_iter()
         .zip(statuses)
         .filter(|(name, _)| *name != "已上传")
-        .map(|(_, (amt, cnt))| {
-            let blank = amt.is_zero() && cnt == 0;
-            BrandCell {
-                wan: if blank { Decimal::ZERO } else { to_wan(amt) },
-                count: cnt,
-                blank,
-            }
-        });
-    std::array::from_fn(|_| columns.next().unwrap())
-}
-
-fn add_brand_cells(grand: &mut [BrandCell; BRAND_SHOWN], row: [BrandCell; BRAND_SHOWN]) {
-    for (slot, cell) in grand.iter_mut().zip(row) {
-        slot.wan += cell.wan;
-        slot.count += cell.count;
+        .enumerate()
+    {
+        row.set(index, amt, cnt);
     }
-}
-
-fn zero_brand_cells() -> [BrandCell; BRAND_SHOWN] {
-    [BrandCell {
-        wan: Decimal::ZERO,
-        count: 0,
-        blank: true,
-    }; BRAND_SHOWN]
-}
-
-fn finish_brand_cells(cells: &mut [BrandCell; BRAND_SHOWN]) {
-    for cell in cells {
-        cell.blank = cell.wan.is_zero() && cell.count == 0;
-    }
+    row
 }
 
 fn write_tip_row(sheet: &mut ReportSheetBuilder<'_>) -> Result<(), ReportError> {
@@ -411,7 +488,7 @@ fn write_summary_line(
     Ok(())
 }
 
-/// 报表规则第4.2.2节：国补发生额、未上传各占两行表头；昨日、今日、本月放在「12月上传情况」下。
+/// 报表规则第4.2.2节：国补发生额、未上传各占两行表头；昨日、今日、本月放在「本月上传情况」下。
 fn write_category_brand_header(sheet: &mut ReportSheetBuilder<'_>) -> Result<(), ReportError> {
     let top = sheet.cur_row;
     let ws = &mut *sheet.ws;
@@ -423,7 +500,7 @@ fn write_category_brand_header(sheet: &mut ReportSheetBuilder<'_>) -> Result<(),
     ws.merge_range(top, 1, top + 2, 1, "品牌", fmt)?;
     ws.merge_range(top, 2, top + 1, 3, "国补发生额", fmt)?;
     ws.merge_range(top, 4, top + 1, 5, "未上传", fmt)?;
-    ws.merge_range(top, 6, top, 11, "12月上传情况", fmt)?;
+    ws.merge_range(top, 6, top, 11, "本月上传情况", fmt)?;
     ws.merge_range(top + 1, 6, top + 1, 7, "昨日上传", fmt)?;
     ws.merge_range(top + 1, 8, top + 1, 9, "今日上传", fmt)?;
     ws.merge_range(top + 1, 10, top + 1, 11, "本月单月累计上传", fmt)?;
@@ -432,27 +509,6 @@ fn write_category_brand_header(sheet: &mut ReportSheetBuilder<'_>) -> Result<(),
         ws.write_string_with_format(top + 2, col + 1, "数量", fmt)?;
     }
     sheet.cur_row += 3;
-    Ok(())
-}
-
-fn write_brand_cells(
-    ws: &mut Worksheet,
-    row_idx: u32,
-    cells: [BrandCell; BRAND_SHOWN],
-    money_fmt: &Format,
-    count_fmt: &Format,
-    blank_fmt: &Format,
-) -> Result<(), ReportError> {
-    for (i, cell) in cells.into_iter().enumerate() {
-        let col = 2 + i as u16 * 2;
-        if cell.blank {
-            ws.write_blank(row_idx, col, blank_fmt)?;
-            ws.write_blank(row_idx, col + 1, blank_fmt)?;
-        } else {
-            ws.write_with_format(row_idx, col, cell.wan, money_fmt)?;
-            ws.write_number_with_format(row_idx, col + 1, cell.count as f64, count_fmt)?;
-        }
-    }
     Ok(())
 }
 
@@ -471,77 +527,33 @@ fn build_category_brand_sheet(
     )?;
     write_category_brand_header(&mut sheet)?;
 
-    let ws = &mut *sheet.ws;
-    let mut row_idx = sheet.cur_row;
-    let mut grand = zero_brand_cells();
-    for group in summary.categories() {
-        let cat = group.category();
-        if cat == "数码" {
-            let cells = brand_columns(group.totals());
-            add_brand_cells(&mut grand, cells);
-            ws.set_row_height(row_idx, 22.0)?;
-            ws.merge_range(row_idx, 0, row_idx, 1, cat, &s.subtotal_text_center)?;
-            write_brand_cells(
-                ws,
-                row_idx,
-                cells,
-                &s.subtotal_money,
-                &s.subtotal_int_count,
-                &s.subtotal_text_right,
-            )?;
-            row_idx += 1;
-            continue;
-        }
-        let start_row = row_idx;
-        let mut category = zero_brand_cells();
-        for brand in group.brands() {
-            let cells = brand_columns(brand.statuses());
-            add_brand_cells(&mut category, cells);
-            add_brand_cells(&mut grand, cells);
-            ws.set_row_height(row_idx, 22.0)?;
-            ws.write_string_with_format(row_idx, 0, cat, &s.text_center)?;
-            ws.write_string_with_format(row_idx, 1, brand.brand(), &s.text_left)?;
-            write_brand_cells(ws, row_idx, cells, &s.money, &s.int_count, &s.text_right)?;
-            row_idx += 1;
-        }
-        // 空财务大类只有未匹配行，不再加一行与它相同的总计。
-        if cat.is_empty() {
-            if row_idx > start_row + 1 {
-                ws.merge_range(start_row, 0, row_idx - 1, 0, cat, &s.text_center)?;
-            }
-            continue;
-        }
-        finish_brand_cells(&mut category);
-        ws.set_row_height(row_idx, 22.0)?;
-        ws.write_string_with_format(row_idx, 0, cat, &s.text_center)?;
-        ws.write_string_with_format(row_idx, 1, "总计", &s.tip_row)?;
-        write_brand_cells(
-            ws,
-            row_idx,
-            category,
-            &s.subtotal_money,
-            &s.subtotal_int_count,
-            &s.subtotal_text_right,
-        )?;
-        let end_row = row_idx;
-        row_idx += 1;
-        if end_row > start_row {
-            ws.merge_range(start_row, 0, end_row, 0, cat, &s.text_center)?;
-        }
-    }
-    finish_brand_cells(&mut grand);
-    ws.set_row_height(row_idx, 22.0)?;
-    ws.merge_range(row_idx, 0, row_idx, 1, "总计", &s.subtotal_text_center)?;
-    write_brand_cells(
-        ws,
-        row_idx,
-        grand,
-        &s.subtotal_money,
-        &s.subtotal_int_count,
-        &s.subtotal_text_right,
-    )?;
-
-    Ok(())
+    let groups = summary.categories().iter().map(|group| {
+        let brands = group
+            .brands()
+            .iter()
+            .map(|brand| (brand.brand(), brand.statuses()))
+            .collect();
+        (group.category(), brand_columns(group.totals()), brands)
+    });
+    write_category_table(
+        sheet.ws,
+        sheet.cur_row,
+        s,
+        groups,
+        brand_columns,
+        |ws, row, cells, subtotal| {
+            let (money, count, blank) = if subtotal {
+                (
+                    &s.subtotal_money,
+                    &s.subtotal_int_count,
+                    &s.subtotal_text_right,
+                )
+            } else {
+                (&s.money, &s.int_count, &s.text_right)
+            };
+            cells.write_pairs(ws, row, BRAND_PAIR_COLS, money, count, blank)
+        },
+    )
 }
 
 fn build_failed_records_sheet(
@@ -659,7 +671,7 @@ fn write_closing_header(sheet: &mut ReportSheetBuilder<'_>) -> Result<(), Report
     ws.merge_range(top, 0, top + 2, 0, "财务大类", fmt)?;
     ws.merge_range(top, 1, top + 2, 1, "品牌", fmt)?;
     ws.merge_range(top, 2, top, 7, "国补发生额", fmt)?;
-    for (col, label) in [(2, "1-11月累计"), (4, "12月新增"), (6, "全年合计")] {
+    for (col, label) in [(2, "1-11月累计"), (4, "本月新增"), (6, "全年合计")] {
         ws.merge_range(top + 1, col, top + 1, col + 1, label, fmt)?;
     }
     ws.merge_range(top, 8, top + 1, 9, "国补回款", fmt)?;
@@ -675,10 +687,10 @@ fn write_closing_header(sheet: &mut ReportSheetBuilder<'_>) -> Result<(), Report
         ws.merge_range(top + 1, col, top + 1, col + 1, label, fmt)?;
     }
     ws.merge_range(top + 1, 21, top + 1, 23, "未上传分类（台数）", fmt)?;
-    ws.merge_range(top, 24, top, 27, "12月上传情况", fmt)?;
+    ws.merge_range(top, 24, top, 27, "本月上传情况", fmt)?;
     ws.merge_range(top + 1, 24, top + 1, 25, "昨日上传", fmt)?;
     ws.merge_range(top + 1, 26, top + 1, 27, "累计上传", fmt)?;
-    for col in [2, 4, 6, 8, 11, 13, 15, 17, 19, 24, 26] {
+    for col in CLOSING_PAIR_COLS {
         ws.write_string_with_format(top + 2, col, "金额（万元）", fmt)?;
         ws.write_string_with_format(top + 2, col + 1, "台数", fmt)?;
     }
@@ -690,25 +702,10 @@ fn write_closing_header(sheet: &mut ReportSheetBuilder<'_>) -> Result<(), Report
 }
 
 /// 收尾表一行的显示值。发生额和状态金额已换成万元；小计是四个未回款状态的已舍入金额之和。最后两格是昨日上传和本月累计上传。
-#[derive(Clone, Copy)]
-struct ClosingShown {
-    amounts: [Decimal; CLOSING_CELLS],
-    counts: [i64; CLOSING_CELLS],
-    blank: [bool; CLOSING_CELLS],
-}
-
-fn show_closing(metrics: super::summary_data::ClosingMetrics) -> ClosingShown {
-    let mut shown = ClosingShown {
-        amounts: [Decimal::ZERO; CLOSING_CELLS],
-        counts: [0; CLOSING_CELLS],
-        blank: [true; CLOSING_CELLS],
-    };
+fn show_closing(metrics: super::summary_data::ClosingMetrics) -> PairCells<CLOSING_CELLS> {
+    let mut shown = PairCells::zero();
     for (index, (amount, count)) in metrics.pairs().into_iter().enumerate().take(8) {
-        shown.counts[index] = count;
-        shown.blank[index] = amount.is_zero() && count == 0;
-        if !shown.blank[index] {
-            shown.amounts[index] = to_wan(amount);
-        }
+        shown.set(index, amount, count);
     }
     for index in 4..8 {
         shown.amounts[8] += shown.amounts[index];
@@ -716,59 +713,16 @@ fn show_closing(metrics: super::summary_data::ClosingMetrics) -> ClosingShown {
     }
     shown.blank[8] = shown.amounts[8].is_zero() && shown.counts[8] == 0;
     for (offset, (amount, count)) in metrics.uploads().into_iter().enumerate() {
-        let index = 9 + offset;
-        shown.counts[index] = count;
-        shown.blank[index] = amount.is_zero() && count == 0;
-        if !shown.blank[index] {
-            shown.amounts[index] = to_wan(amount);
-        }
+        shown.set(9 + offset, amount, count);
     }
     shown
 }
 
-fn add_closing_shown(total: &mut ClosingShown, row: ClosingShown) {
-    for index in 0..CLOSING_CELLS {
-        total.amounts[index] += row.amounts[index];
-        total.counts[index] += row.counts[index];
-    }
-}
-
-fn finish_closing_shown(row: &mut ClosingShown) {
-    for index in 0..CLOSING_CELLS {
-        row.blank[index] = row.amounts[index].is_zero() && row.counts[index] == 0;
-    }
-}
-
-fn closing_rate(row: ClosingShown) -> f64 {
+fn closing_rate(row: PairCells<CLOSING_CELLS>) -> f64 {
     super::summary_data::div_pct(row.amounts[3] + row.amounts[4], row.amounts[2])
 }
 
-fn write_closing_shown(
-    ws: &mut Worksheet,
-    row: u32,
-    shown: ClosingShown,
-    money: &Format,
-    count: &Format,
-    blank: &Format,
-    percent: &Format,
-) -> Result<(), ReportError> {
-    for (col, index) in CLOSING_PAIR_COLS.into_iter().zip(0..CLOSING_CELLS) {
-        if shown.blank[index] {
-            ws.write_blank(row, col, blank)?;
-            ws.write_blank(row, col + 1, blank)?;
-        } else {
-            ws.write_with_format(row, col, shown.amounts[index], money)?;
-            ws.write_number_with_format(row, col + 1, shown.counts[index] as f64, count)?;
-        }
-    }
-    ws.write_number_with_format(row, 10, closing_rate(shown), percent)?;
-    for col in 21..24 {
-        ws.write_blank(row, col, blank)?;
-    }
-    Ok(())
-}
-
-/// 报表规则第4.7节：按财务大类、品牌列出国补发生、回款、未回款和 12 月上传情况。未上传分类留空。
+/// 报表规则第4.7节：按财务大类、品牌列出国补发生、回款、未回款和本月上传情况。未上传分类留空。
 fn build_closing_sheet(
     wb: &mut Workbook,
     s: &StylePool,
@@ -786,94 +740,39 @@ fn build_closing_sheet(
     )?;
     write_closing_header(&mut sheet)?;
 
-    let ws = &mut *sheet.ws;
-    let mut row_idx = sheet.cur_row;
-    let mut grand = ClosingShown {
-        amounts: [Decimal::ZERO; CLOSING_CELLS],
-        counts: [0; CLOSING_CELLS],
-        blank: [true; CLOSING_CELLS],
-    };
-    for group in summary.categories() {
-        let cat = group.category();
-        if cat == "数码" {
-            let shown = show_closing(group.totals());
-            add_closing_shown(&mut grand, shown);
-            ws.set_row_height(row_idx, 22.0)?;
-            ws.merge_range(row_idx, 0, row_idx, 1, cat, &s.subtotal_text_center)?;
-            write_closing_shown(
-                ws,
-                row_idx,
-                shown,
-                &s.subtotal_money,
-                &s.subtotal_int_count,
-                &s.subtotal_text_right,
-                &s.subtotal_percent,
-            )?;
-            row_idx += 1;
-            continue;
-        }
-        let start_row = row_idx;
-        let mut category = ClosingShown {
-            amounts: [Decimal::ZERO; CLOSING_CELLS],
-            counts: [0; CLOSING_CELLS],
-            blank: [true; CLOSING_CELLS],
-        };
-        for brand in group.brands() {
-            let shown = show_closing(brand.metrics());
-            add_closing_shown(&mut category, shown);
-            add_closing_shown(&mut grand, shown);
-            ws.set_row_height(row_idx, 22.0)?;
-            ws.write_string_with_format(row_idx, 0, cat, &s.text_center)?;
-            ws.write_string_with_format(row_idx, 1, brand.brand(), &s.text_left)?;
-            write_closing_shown(
-                ws,
-                row_idx,
-                shown,
-                &s.money,
-                &s.int_count,
-                &s.text_right,
-                &s.percent,
-            )?;
-            row_idx += 1;
-        }
-        if cat.is_empty() {
-            if row_idx > start_row + 1 {
-                ws.merge_range(start_row, 0, row_idx - 1, 0, cat, &s.text_center)?;
+    let groups = summary.categories().iter().map(|group| {
+        let brands = group
+            .brands()
+            .iter()
+            .map(|brand| (brand.brand(), brand.metrics()))
+            .collect();
+        (group.category(), show_closing(group.totals()), brands)
+    });
+    write_category_table(
+        sheet.ws,
+        sheet.cur_row,
+        s,
+        groups,
+        show_closing,
+        |ws, row, shown, subtotal| {
+            let (money, count, blank, percent) = if subtotal {
+                (
+                    &s.subtotal_money,
+                    &s.subtotal_int_count,
+                    &s.subtotal_text_right,
+                    &s.subtotal_percent,
+                )
+            } else {
+                (&s.money, &s.int_count, &s.text_right, &s.percent)
+            };
+            shown.write_pairs(ws, row, CLOSING_PAIR_COLS, money, count, blank)?;
+            ws.write_number_with_format(row, 10, closing_rate(shown), percent)?;
+            for col in 21..24 {
+                ws.write_blank(row, col, blank)?;
             }
-            continue;
-        }
-        finish_closing_shown(&mut category);
-        ws.set_row_height(row_idx, 22.0)?;
-        ws.write_string_with_format(row_idx, 0, cat, &s.text_center)?;
-        ws.write_string_with_format(row_idx, 1, "总计", &s.tip_row)?;
-        write_closing_shown(
-            ws,
-            row_idx,
-            category,
-            &s.subtotal_money,
-            &s.subtotal_int_count,
-            &s.subtotal_text_right,
-            &s.subtotal_percent,
-        )?;
-        let end_row = row_idx;
-        row_idx += 1;
-        if end_row > start_row {
-            ws.merge_range(start_row, 0, end_row, 0, cat, &s.text_center)?;
-        }
-    }
-    finish_closing_shown(&mut grand);
-    ws.set_row_height(row_idx, 22.0)?;
-    ws.merge_range(row_idx, 0, row_idx, 1, "总计", &s.subtotal_text_center)?;
-    write_closing_shown(
-        ws,
-        row_idx,
-        grand,
-        &s.subtotal_money,
-        &s.subtotal_int_count,
-        &s.subtotal_text_right,
-        &s.subtotal_percent,
-    )?;
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1024,7 +923,7 @@ mod status_tests {
         );
         assert_eq!(
             brands.get_value((3, 6)),
-            Some(&Data::String("12月上传情况".into()))
+            Some(&Data::String("本月上传情况".into()))
         );
         assert_eq!(
             brands.get_value((4, 6)),
@@ -1177,13 +1076,13 @@ mod status_tests {
                 );
             }
         }
-        // Uploaded：国补发生额=10万/10，未上传及 12 月上传情况留空。
+        // Uploaded：国补发生额=10万/10，未上传及本月上传情况留空。
         assert_eq!(brands.get_value((8, 2)), Some(&Data::Float(10.0)));
         assert_eq!(brands.get_value((8, 3)), Some(&Data::Float(10.0)));
         for col in 4..12 {
             assert_eq!(brands.get_value((8, col)), Some(&Data::Empty));
         }
-        // ZeroAmount、ZeroQty、Negative：国补发生额与未上传一致（万元），12 月上传情况留空。
+        // ZeroAmount、ZeroQty、Negative：国补发生额与未上传一致（万元），本月上传情况留空。
         for (row, amount, quantity) in [(10, 0.0, 2.0), (11, 4.0, 0.0), (13, -5.0, -1.0)] {
             assert_eq!(brands.get_value((row, 2)), Some(&Data::Float(amount)));
             assert_eq!(brands.get_value((row, 3)), Some(&Data::Float(quantity)));
@@ -1507,8 +1406,39 @@ mod status_tests {
             !xml.contains("<conditionalFormatting"),
             "should use static fills instead of COUNTIF conditional formatting"
         );
-        let highlighted =
-            crate::reporting::reader::get_colored_row_indices(&path, "FFFFF2CC").unwrap();
+        let styles_xml = zip_entry(&path, "xl/styles.xml");
+        let yellow_fill = styles_xml
+            .split("<fill>")
+            .skip(1)
+            .position(|part| part.contains("rgb=\"FFFFF2CC\""))
+            .expect("missing #FFF2CC fill");
+        let xf_marker = format!("fillId=\"{yellow_fill}\"");
+        let yellow_xfs: HashSet<usize> = styles_xml
+            .split("<cellXfs")
+            .nth(1)
+            .unwrap()
+            .split("<xf ")
+            .skip(1)
+            .enumerate()
+            .filter(|(_, tag)| tag.split('>').next().unwrap_or("").contains(&xf_marker))
+            .map(|(idx, _)| idx)
+            .collect();
+        let highlighted: HashSet<u32> = xml
+            .split("<row r=\"")
+            .skip(1)
+            .filter_map(|row_xml| {
+                let row_no: u32 = row_xml.split('"').next()?.parse().ok()?;
+                let body = row_xml.split("</row>").next()?;
+                let has_yellow = body.split("<c ").skip(1).any(|cell| {
+                    cell.split(" s=\"")
+                        .nth(1)
+                        .and_then(|rest| rest.split('"').next())
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .is_some_and(|xf| yellow_xfs.contains(&xf))
+                });
+                has_yellow.then_some(row_no)
+            })
+            .collect();
         std::fs::remove_file(&path).unwrap();
         // Row 6-7: DUP, DUP (不标黄); Row 8-9: "0012", "12" (均标黄); Row 10: "" (不标黄).
         assert_eq!(highlighted, HashSet::from([8, 9]));
@@ -1823,9 +1753,10 @@ mod status_tests {
             cell_to_string(sheet.get_value((3, 10)).unwrap()),
             "国补回款率（含审核通过未回款）"
         );
+        assert_eq!(cell_to_string(sheet.get_value((4, 4)).unwrap()), "本月新增");
         assert_eq!(
             cell_to_string(sheet.get_value((3, 24)).unwrap()),
-            "12月上传情况"
+            "本月上传情况"
         );
         assert_eq!(
             cell_to_string(sheet.get_value((4, 21)).unwrap()),

@@ -66,6 +66,7 @@ pub struct PipelineContext {
     tables: HashMap<Category, Rc<Table>>,
     authority: Option<Rc<HashSet<String>>>,
     invoices: Option<Rc<MultiValueIndex>>,
+    invoice_records: Option<Vec<invoice::InvoiceRecord>>,
     receipts: Option<Rc<MultiValueIndex>>,
     stats: Option<MatchStats>,
 }
@@ -121,9 +122,14 @@ impl PipelineContext {
         Ok(index)
     }
 
-    pub(crate) fn store_invoices(&mut self, records: &[invoice::InvoiceRecord]) {
-        let index = Rc::new(invoice::document_index(records));
+    pub(crate) fn store_invoices(&mut self, records: Vec<invoice::InvoiceRecord>) {
+        let index = Rc::new(invoice::document_index(&records));
         self.invoices = Some(index);
+        self.invoice_records = Some(records);
+    }
+
+    pub(crate) fn invoice_records(&self) -> Option<&[invoice::InvoiceRecord]> {
+        self.invoice_records.as_deref()
     }
 
     /// 收款单`备注`索引，构建规则见`receipts::remark_index`。

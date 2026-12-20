@@ -641,7 +641,7 @@ impl RefundSubsidyIndex {
         }
     }
 
-    /// 按`订单号`（主键，去首尾空白）→`检索参考号`（次键）依次在回款明细索引中查找
+    /// 按`订单号`（主键，去首尾空白）→`检索参考号`（次键，去首尾空白）依次在回款明细索引中查找
     /// 唯一命中的`补贴金额`；命中即停，同级歧义立即停止、不再尝试下一级。
     pub(super) fn matched(&self, order_no: &str, reference: &str) -> Option<Decimal> {
         for (index, key) in [

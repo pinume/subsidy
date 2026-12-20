@@ -12,7 +12,11 @@ use super::styles::StylePool;
 use super::unique_index::UniqueIndex;
 
 /// Generate Workbook 2: 26年国补门店财务统筹表.xlsx (4 Sheets)
-pub fn generate_store_finance_workbook(input_dir: &Path, output_path: &Path) -> Result<(), String> {
+#[cfg(test)]
+pub(crate) fn generate_store_finance_workbook(
+    input_dir: &Path,
+    output_path: &Path,
+) -> Result<(), String> {
     let inputs = CommonInputs::load(input_dir)?;
     generate_with_inputs(input_dir, output_path, &inputs).map(|_| ())
 }

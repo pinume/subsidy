@@ -6,10 +6,19 @@ use crate::io::{
     paths::{REPORT_DIR, sibling_output_dir, validate_output_dir},
     publisher,
 };
+use crate::jobs::invoice::InvoiceRecord;
 use crate::model::ProcessError;
-use crate::reporting::{data::CommonInputs, finance_wb, ledger::LedgerBatch, summary_wb};
+use crate::reporting::{
+    data::CommonInputs, finance_wb, ledger::LedgerBatch, summary_data::AnomalyColors, summary_wb,
+};
 
-pub(super) fn run_all(input: &Path, cleaned: &Path, cleaning_ok: bool) -> bool {
+pub(super) fn run_all(
+    input: &Path,
+    cleaned: &Path,
+    cleaning_ok: bool,
+    colors: &AnomalyColors,
+    cached_invoices: Option<&[InvoiceRecord]>,
+) -> bool {
     let output = match sibling_output_dir(input, REPORT_DIR) {
         Ok(dir) => dir,
         Err(error) => {
@@ -20,13 +29,9 @@ pub(super) fn run_all(input: &Path, cleaned: &Path, cleaning_ok: bool) -> bool {
     let mut all_ok = true;
     // 明细不是同一批时不重写，避免盖掉上一份完整工作簿。只在真正加载时创建缓存。
     let common_inputs = cleaning_ok.then(OnceCell::new);
-    for (stem, generator) in [
-        (
-            "国补上传情况汇总",
-            summary_wb::generate_with_inputs
-                as fn(&Path, &Path, &CommonInputs) -> Result<Vec<String>, String>,
-        ),
-        ("26年国补门店财务统筹表", finance_wb::generate_with_inputs),
+    for (stem, is_summary) in [
+        ("国补上传情况汇总", true),
+        ("26年国补门店财务统筹表", false),
     ] {
         let Some(common_inputs) = &common_inputs else {
             println!("[{stem}] 清洗未全部成功，保留已有报表。");
@@ -37,11 +42,15 @@ pub(super) fn run_all(input: &Path, cleaned: &Path, cleaning_ok: bool) -> bool {
                 .get_or_init(|| CommonInputs::load(cleaned))
                 .as_ref()
                 .map_err(Clone::clone)?;
-            generator(cleaned, path, inputs)
+            if is_summary {
+                summary_wb::generate_with_inputs(path, inputs, colors)
+            } else {
+                finance_wb::generate_with_inputs(cleaned, path, inputs)
+            }
         });
     }
-    // 台账直接读取原始数据，不依赖本次清洗结果。
-    let mut ledgers = LedgerBatch::new(input);
+    // 台账直接读取原始补贴明细，发票优先复用清洗阶段已读记录。
+    let mut ledgers = LedgerBatch::new_with_invoices(input, cached_invoices);
     all_ok &= attempt(input, &output, "家电台账", |path| {
         ledgers.generate_appliance(path)
     });
@@ -128,7 +137,13 @@ mod tests {
         }
         crate::reporting::reader::take_read_paths();
         // Tables parse, but missing business fields make both renderers fail independently.
-        assert!(!run_all(&input, &cleaned, true));
+        assert!(!run_all(
+            &input,
+            &cleaned,
+            true,
+            &AnomalyColors::default(),
+            None
+        ));
         let paths = crate::reporting::reader::take_read_paths();
         assert_eq!(paths.len(), 7);
         for name in names {
@@ -163,7 +178,13 @@ mod tests {
         }
         invoices.save(input.join("发票_20260201.xlsx")).unwrap();
         // 缺少清洗明细和家电原始补贴明细，各自报错，数码台账照常发布。
-        assert!(!run_all(&input, &root.join("国补明细"), true));
+        assert!(!run_all(
+            &input,
+            &root.join("国补明细"),
+            true,
+            &AnomalyColors::default(),
+            None
+        ));
         assert_eq!(
             std::fs::read(reports.join("家电台账.xlsx")).unwrap(),
             b"old ledger"
@@ -197,7 +218,13 @@ mod tests {
         let summary = reports.join("国补上传情况汇总.xlsx");
         std::fs::write(&summary, b"old summary").unwrap();
         crate::reporting::reader::take_read_paths();
-        assert!(!run_all(&input, &cleaned, false));
+        assert!(!run_all(
+            &input,
+            &cleaned,
+            false,
+            &AnomalyColors::default(),
+            None
+        ));
         assert!(crate::reporting::reader::take_read_paths().is_empty());
         assert_eq!(std::fs::read(&summary).unwrap(), b"old summary");
         std::fs::remove_dir_all(root).unwrap();

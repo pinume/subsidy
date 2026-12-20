@@ -119,14 +119,25 @@ const DIGITAL: Ledger = Ledger {
 /// 一次台账阶段：绑定一个源目录，两份台账的源数据与发票索引都来自该目录。
 pub(crate) struct LedgerBatch<'a> {
     input_dir: &'a Path,
-    /// 首次成功读取后复用。
+    /// 清洗阶段已成功读取的原始发票记录（避免重复读盘）。
+    cached_invoices: Option<&'a [invoice::InvoiceRecord]>,
+    /// 首次成功构建后复用。
     invoices: Option<InvoiceIndex>,
 }
 
 impl<'a> LedgerBatch<'a> {
+    #[cfg(test)]
     pub(crate) fn new(input_dir: &'a Path) -> Self {
+        Self::new_with_invoices(input_dir, None)
+    }
+
+    pub(crate) fn new_with_invoices(
+        input_dir: &'a Path,
+        cached_invoices: Option<&'a [invoice::InvoiceRecord]>,
+    ) -> Self {
         Self {
             input_dir,
+            cached_invoices,
             invoices: None,
         }
     }
@@ -158,7 +169,10 @@ impl<'a> LedgerBatch<'a> {
         // 到此处才读取发票；只缓存成功结果，失败时下一次调用重新尝试。
         let invoices = match &mut self.invoices {
             Some(index) => index,
-            empty => empty.insert(InvoiceIndex::load(self.input_dir)?),
+            empty => empty.insert(match self.cached_invoices {
+                Some(records) => InvoiceIndex::from_records(records)?,
+                None => InvoiceIndex::load(self.input_dir)?,
+            }),
         };
         invoices.fill(ledger, &mut rows);
         write(ledger, &rows, output)?;
@@ -428,8 +442,12 @@ impl InvoiceIndex {
     /// 读取并校验最新原始发票；非空号码重复时失败，不比较记录内容。
     fn load(input_dir: &Path) -> Result<Self, String> {
         let records = invoice::load_records(input_dir).map_err(|e| e.to_string())?;
+        Self::from_records(&records)
+    }
+
+    fn from_records(records: &[invoice::InvoiceRecord]) -> Result<Self, String> {
         let mut by_number = HashMap::new();
-        for record in &records {
+        for record in records {
             let number = record.invoice_no().trim();
             if number.is_empty() {
                 continue;

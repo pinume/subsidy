@@ -4,7 +4,6 @@ use rust_decimal::prelude::FromPrimitive;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use subsidy::{generate_store_finance_workbook, generate_summary_workbook};
 
 #[path = "fixtures/cli_process.rs"]
 mod cli_process;
@@ -88,15 +87,13 @@ fn real_dataset_invariants() {
     let wb2_path = out_dir.join("26年国补门店财务统筹表.xlsx");
     assert_ledgers(&input, &out_dir);
 
-    // Public standalone APIs must produce the same workbook content as the shared CLI.
+    // 保存首次成功生成的报表副本，用于校验后续失败隔离时旧文件未被覆盖。
     let standalone = root.join("standalone");
     std::fs::create_dir(&standalone).unwrap();
     let standalone_summary = standalone.join("summary.xlsx");
     let standalone_finance = standalone.join("finance.xlsx");
-    generate_summary_workbook(&cleaned, &standalone_summary).unwrap();
-    generate_store_finance_workbook(&cleaned, &standalone_finance).unwrap();
-    assert_workbook_equal(&wb1_path, &standalone_summary);
-    assert_workbook_equal(&wb2_path, &standalone_finance);
+    std::fs::copy(&wb1_path, &standalone_summary).unwrap();
+    std::fs::copy(&wb2_path, &standalone_finance).unwrap();
 
     let mut wb1 = open_workbook_auto(&wb1_path).expect("Open WB1 failed");
     assert_eq!(
@@ -161,7 +158,7 @@ fn real_dataset_invariants() {
     assert_eq!(r_cat.width(), 12);
     assert_eq!(
         r_cat.get_value((3, 6)),
-        Some(&Data::String("12月上传情况".into()))
+        Some(&Data::String("本月上传情况".into()))
     );
     for (col, label) in [
         (2, "国补发生额"),
@@ -240,6 +237,26 @@ fn real_dataset_invariants() {
     assert_eq!(digital_rows, 1, "品类品牌汇总应仅包含一行合并后的数码汇总");
     for (idx, expected) in grand_sums.into_iter().enumerate() {
         assert!((num(&last[2 + idx]) - expected).abs() < 0.001);
+    }
+
+    // 国补收尾工作表与品类品牌汇总共享行序及昨日/累计上传（Y–AB 对 G–H / K–L）。
+    let r_close = wb1.worksheet_range("国补收尾工作表").unwrap();
+    assert_eq!(r_close.width(), 28);
+    assert_eq!(
+        r_close.get_value((4, 4)),
+        Some(&Data::String("本月新增".into()))
+    );
+    assert_eq!(
+        r_close.get_value((3, 24)),
+        Some(&Data::String("本月上传情况".into()))
+    );
+    let close_rows: Vec<_> = r_close.rows().skip(6).collect();
+    assert_eq!(close_rows.len(), data_rows.len());
+    for (cat_row, close_row) in data_rows.iter().zip(close_rows.iter()) {
+        assert_eq!(&close_row[..2], &cat_row[..2]);
+        for (cat_col, close_col) in [(6, 24), (7, 25), (10, 26), (11, 27)] {
+            assert_eq!(close_row[close_col], cat_row[cat_col]);
+        }
     }
 
     // 异常发票明细：按匹配单据号（第8列）升序，空值置后。

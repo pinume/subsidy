@@ -1,21 +1,20 @@
+use std::fmt;
 use std::path::PathBuf;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum ProcessError {
-    #[error("路径无效：{path}（{reason}）", path = path.display())]
-    InvalidPath { path: PathBuf, reason: String },
-
-    #[error("未找到符合规则的源文件：{pattern}")]
-    NoInput { pattern: String },
-
-    #[error("{file} / {sheet}：结构异常：{detail}")]
+    InvalidPath {
+        path: PathBuf,
+        reason: String,
+    },
+    NoInput {
+        pattern: String,
+    },
     Structure {
         file: String,
         sheet: String,
         detail: String,
     },
-
-    #[error("{file} / {sheet} 第{row}行 [{field}]：数据异常，原值“{value}”：{detail}")]
     Data {
         file: String,
         sheet: String,
@@ -24,10 +23,50 @@ pub enum ProcessError {
         value: String,
         detail: String,
     },
-
-    #[error("读取失败：{0}")]
     Read(String),
+    Io(std::io::Error),
+}
 
-    #[error("写入或发布失败：{0}")]
-    Io(#[from] std::io::Error),
+impl fmt::Display for ProcessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath { path, reason } => {
+                write!(f, "路径无效：{}（{reason}）", path.display())
+            }
+            Self::NoInput { pattern } => write!(f, "未找到符合规则的源文件：{pattern}"),
+            Self::Structure {
+                file,
+                sheet,
+                detail,
+            } => write!(f, "{file} / {sheet}：结构异常：{detail}"),
+            Self::Data {
+                file,
+                sheet,
+                row,
+                field,
+                value,
+                detail,
+            } => write!(
+                f,
+                "{file} / {sheet} 第{row}行 [{field}]：数据异常，原值“{value}”：{detail}"
+            ),
+            Self::Read(message) => write!(f, "读取失败：{message}"),
+            Self::Io(error) => write!(f, "写入或发布失败：{error}"),
+        }
+    }
+}
+
+impl std::error::Error for ProcessError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for ProcessError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
 }

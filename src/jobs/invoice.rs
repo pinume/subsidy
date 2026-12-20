@@ -61,6 +61,7 @@ const OUTPUT_HEADERS: [&str; 10] = [
     "品牌",
 ];
 
+#[derive(Debug)]
 pub(crate) struct InvoiceRecord {
     issue_time: Value,
     invoice_type: String,
@@ -393,8 +394,9 @@ impl Job for InvoiceJob {
         ctx: &mut PipelineContext,
     ) -> Result<Table, ProcessError> {
         let records = load_records(input_dir)?;
-        ctx.store_invoices(&records);
-        Ok(classify_and_build_table(records))
+        let table = classify_and_build_table(&records);
+        ctx.store_invoices(records);
+        Ok(table)
     }
 }
 
@@ -568,28 +570,31 @@ pub(crate) fn load_records(input_dir: &Path) -> Result<Vec<InvoiceRecord>, Proce
     Ok(records)
 }
 
-fn classify_and_build_table(records: Vec<InvoiceRecord>) -> Table {
+fn classify_and_build_table(records: &[InvoiceRecord]) -> Table {
     let mut abnormal = Vec::new();
     let mut candidates = Vec::new();
     for record in records {
-        if is_abnormal(&record) {
+        if is_abnormal(record) {
             abnormal.push(record);
         } else {
             candidates.push(record);
         }
     }
 
-    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
     for record in &candidates {
         if let Value::Text(no) = &record.match_doc_no {
-            *counts.entry(no.clone()).or_insert(0) += 1;
+            *counts.entry(no.as_str()).or_insert(0) += 1;
         }
     }
 
     let mut normal = Vec::new();
     let mut duplicate = Vec::new();
     for record in candidates {
-        let is_duplicate = matches!(&record.match_doc_no, Value::Text(no) if counts.get(no).copied().unwrap_or(0) > 1);
+        let is_duplicate = matches!(
+            &record.match_doc_no,
+            Value::Text(no) if counts.get(no.as_str()).copied().unwrap_or(0) > 1
+        );
         if is_duplicate {
             duplicate.push(record);
         } else {
@@ -638,18 +643,18 @@ fn output_columns() -> Vec<Column> {
         .collect()
 }
 
-fn to_row(record: InvoiceRecord, fill: Option<Fill>) -> Row {
+fn to_row(record: &InvoiceRecord, fill: Option<Fill>) -> Row {
     let values = vec![
-        record.issue_time,
-        text_value(record.invoice_type),
-        text_value(record.invoice_no),
-        text_value(record.buyer_name),
-        text_value(record.product_name),
-        text_value(record.remark),
-        text_value(record.invoice_status),
-        record.match_doc_no,
-        text_value(record.finance_category),
-        text_value(record.brand),
+        record.issue_time.clone(),
+        text_value(record.invoice_type.clone()),
+        text_value(record.invoice_no.clone()),
+        text_value(record.buyer_name.clone()),
+        text_value(record.product_name.clone()),
+        text_value(record.remark.clone()),
+        text_value(record.invoice_status.clone()),
+        record.match_doc_no.clone(),
+        text_value(record.finance_category.clone()),
+        text_value(record.brand.clone()),
     ];
     Row { values, fill }
 }
