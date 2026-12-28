@@ -8,7 +8,7 @@ use crate::io::paths::{excel_stem, list_excel_files};
 use crate::io::xlsx_reader::{RawCell, SheetGrid, for_each_sheet};
 use crate::model::{Column, ColumnType, DecimalScale, ProcessError, Row, Table, Value};
 
-use super::refund::{REFUND_APPLIANCE, REFUND_DIGITAL, RefundSubsidyIndex};
+use super::refund::{REFUND_APPLIANCE, REFUND_DIGITAL, REFUND_SMART_HOME, RefundSubsidyIndex};
 use super::{
     ALLOWED_MERCHANTS, Category, Job, MERCHANT_APPLIANCE, MERCHANT_DIGITAL, MultiValueIndex,
     PipelineContext, amount_value, cell_amount, cell_date_or_text, cell_datetime_or_text,
@@ -688,9 +688,11 @@ pub(crate) fn appliance_references_by_order(
                             )
                         });
                     let (order, reference) = (order?, reference?);
-                    let (order, reference) =
-                        (order.text_or_empty().trim(), reference.text_or_empty());
-                    if !order.is_empty() && !reference.trim().is_empty() {
+                    let (order, reference) = (
+                        order.text_or_empty().trim(),
+                        reference.text_or_empty().trim(),
+                    );
+                    if !order.is_empty() && !reference.is_empty() {
                         match references.entry(order.to_string()) {
                             std::collections::hash_map::Entry::Vacant(entry) => {
                                 entry.insert(reference.to_string());
@@ -734,16 +736,21 @@ fn run_uploaded(
     }
 
     // 补贴金额匹配的回款明细依赖：缺失或结构异常时同样必须停止，直接复用 RefundJob::run()
-    // 的全部校验；只取其“正常区域”（非粉色沉底/重复记录）作为匹配对象。
-    let refund_job: &dyn Job = match config.category {
+    // 的全部校验；若存在同年份智能家居回款，按当前商户号一并纳入正常区域（非粉色）索引。
+    let refund_job = match config.category {
         Category::UploadedAppliance => &REFUND_APPLIANCE,
         Category::UploadedDigital => &REFUND_DIGITAL,
         other => unreachable!(
             "UploadedConfig 只用于 UploadedAppliance/UploadedDigital，实际为 {other:?}"
         ),
     };
-    let refund_subsidy =
-        RefundSubsidyIndex::from_table(refund_job.run_shared(input_dir, ctx)?.as_ref());
+    let main_refund = refund_job.run_shared(input_dir, ctx)?;
+    let smart_home_refund = REFUND_SMART_HOME.run_optional_shared(input_dir, ctx)?;
+    let refund_subsidy = RefundSubsidyIndex::from_tables(
+        main_refund.as_ref(),
+        smart_home_refund.as_deref(),
+        config.merchant_no,
+    );
     let subsidy_cap = subsidy_cap(config.category);
 
     let mut rows = Vec::new();
@@ -2068,6 +2075,187 @@ mod tests {
         let error = appliance_references_by_order(&dir).unwrap_err();
         assert!(matches!(error, ProcessError::Data { .. }), "{error}");
         assert!(error.to_string().contains("ORD-1"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn uploaded_matches_same_year_smart_home_by_merchant_and_rejects_broken_smart_home() {
+        let dir = unique_temp_path("uploaded-smart-home");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_refund_appliance_fixture(&dir, &[]);
+        write_refund_digital_fixture(&dir, &[]);
+
+        // 家电与数码已上传各有一条“审核通过”记录，主回款均未命中，需靠同年份智能家居命中。
+        let app_headers = standard_headers(&APPLIANCE_TAIL);
+        let mut app_row = appliance_row("UUID-APP", MERCHANT_APPLIANCE, "ORD-SH-APP");
+        app_row[VALUE_COL_REFERENCE] = "REF-SH-APP";
+        app_row[VALUE_COL_STATUS] = "审核通过";
+        app_row[VALUE_COL_TRANSACTION_AMOUNT] = "2000.00";
+        write_workbook(
+            &dir.join("MER_89813015722APT1_20261228_yjhx.xlsx"),
+            "自主品类",
+            &app_headers,
+            &[app_row],
+        );
+        let dig_headers = standard_headers(&DIGITAL_TAIL);
+        let mut dig_row = digital_row("UUID-DIG", MERCHANT_DIGITAL, "ORD-SH-DIG");
+        dig_row[VALUE_COL_REFERENCE] = "REF-SH-DIG";
+        dig_row[VALUE_COL_STATUS] = "审核通过";
+        dig_row[VALUE_COL_TRANSACTION_AMOUNT] = "799.00";
+        write_workbook(
+            &dir.join("MER_89813014812B06R_20261228_yjhx.xlsx"),
+            "自主品类",
+            &dig_headers,
+            &[dig_row],
+        );
+
+        let sh_headers = [
+            "拨付批次",
+            "商户订单号",
+            "参考号",
+            "销售企业名称",
+            "商户编号",
+            "商品编码",
+            "销售金额",
+            "补贴金额",
+            "SN码",
+            "所在地区",
+            "类别",
+            "商品名称",
+            "发票号码",
+        ];
+        let write_sh = |filename: &str, rows: &[&[&str]]| {
+            let mut book = Workbook::new();
+            let ws = book.add_worksheet();
+            ws.set_name("智能家居批次").unwrap();
+            for (c, h) in sh_headers.iter().enumerate() {
+                ws.write_string(0, c as u16, *h).unwrap();
+            }
+            for (r, row) in rows.iter().enumerate() {
+                for (c, v) in row.iter().enumerate() {
+                    ws.write_string(1 + r as u32, c as u16, *v).unwrap();
+                }
+            }
+            book.save(dir.join(filename)).unwrap();
+        };
+
+        // 2025 智能家居不应命中 2026 主回款。
+        write_sh(
+            "2025智能家居.xlsx",
+            &[&[
+                "B0",
+                "ORD-SH-APP",
+                "REF-SH-APP",
+                "企业",
+                MERCHANT_APPLIANCE,
+                "C1",
+                "2000",
+                "254.85",
+                "SN1",
+                "石家庄",
+                "JZ79-烟机",
+                "商品",
+                "INV1",
+            ]],
+        );
+        let before = UPLOADED_APPLIANCE.run(&dir).unwrap();
+        assert_eq!(
+            before.rows[0].values[VALUE_COL_STATUS],
+            Value::Text("审核通过未回款".into())
+        );
+
+        // 放入同年份 2026智能家居.xlsx：按商编分别命中家电与数码。
+        write_sh(
+            "2026智能家居.xlsx",
+            &[
+                &[
+                    "B1",
+                    "ORD-SH-APP",
+                    "REF-SH-APP",
+                    "企业",
+                    MERCHANT_APPLIANCE,
+                    "C1",
+                    "2000",
+                    "254.85",
+                    "SN1",
+                    "石家庄",
+                    "JZ79-烟机",
+                    "商品",
+                    "INV1",
+                ],
+                &[
+                    "B1",
+                    "ORD-SH-DIG",
+                    "REF-SH-DIG",
+                    "企业",
+                    MERCHANT_DIGITAL,
+                    "C2",
+                    "799",
+                    "119.85",
+                    "SN2",
+                    "石家庄",
+                    "JZ33-智能耳机",
+                    "耳机",
+                    "INV2",
+                ],
+            ],
+        );
+        let mut ctx = PipelineContext::new();
+        let app_table = UPLOADED_APPLIANCE.run_in_context(&dir, &mut ctx).unwrap();
+        assert_eq!(
+            app_table.rows[0].values[VALUE_COL_STATUS],
+            Value::Text("已回款".into())
+        );
+        assert_eq!(
+            app_table.rows[0].values[58],
+            Value::Decimal(Decimal::new(25485, 2))
+        );
+        let dig_table = UPLOADED_DIGITAL.run_in_context(&dir, &mut ctx).unwrap();
+        assert_eq!(
+            dig_table.rows[0].values[VALUE_COL_STATUS],
+            Value::Text("已回款".into())
+        );
+        assert_eq!(
+            dig_table.rows[0].values[58],
+            Value::Decimal(Decimal::new(11985, 2))
+        );
+
+        // 同年份 2026智能家居.xlsx 结构损坏时，已上传必须报错终止，不得静默退回估算。
+        let mut broken = Workbook::new();
+        broken
+            .add_worksheet()
+            .write_string(0, 0, "拨付批次")
+            .unwrap();
+        broken.save(dir.join("2026智能家居.xlsx")).unwrap();
+        assert!(UPLOADED_APPLIANCE.run(&dir).is_err());
+        assert!(UPLOADED_DIGITAL.run(&dir).is_err());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn appliance_references_by_order_trims_reference_whitespace_before_conflict_check() {
+        let dir = unique_temp_path("uploaded-ref-trim");
+        std::fs::create_dir_all(&dir).unwrap();
+        let headers = standard_headers(&APPLIANCE_TAIL);
+        let mut row1 = appliance_row("UUID-1", MERCHANT_APPLIANCE, "ORD-1");
+        row1[VALUE_COL_REFERENCE] = "16867252734N";
+        let mut row2 = appliance_row("UUID-2", MERCHANT_APPLIANCE, " ORD-1 ");
+        row2[VALUE_COL_REFERENCE] = " 16867252734N ";
+        write_workbook(
+            &dir.join(format!("MER_{MERCHANT_APPLIANCE}_1.xlsx")),
+            "家电",
+            &headers,
+            &[row1],
+        );
+        write_workbook(
+            &dir.join(format!("MER_{MERCHANT_APPLIANCE}_2.xlsx")),
+            "家电",
+            &headers,
+            &[row2],
+        );
+        let refs = appliance_references_by_order(&dir).unwrap();
+        assert_eq!(refs.get("ORD-1").map(String::as_str), Some("16867252734N"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

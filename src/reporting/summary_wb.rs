@@ -1,3 +1,4 @@
+use chrono::{FixedOffset, Utc};
 use rust_decimal::Decimal;
 use rust_xlsxwriter::{Format, Workbook, Worksheet};
 use std::path::Path;
@@ -36,7 +37,9 @@ pub(crate) fn generate_with_inputs(
         &inputs.dig_upload,
         &uploads,
     )?;
-    let today = chrono::Local::now().date_naive();
+    // 报表规则第4.2.1节：固定按北京时间（UTC+8）确定“今日”，避免 UTC 宿主机凌晨跨日偏移。
+    let beijing = FixedOffset::east_opt(8 * 3600).expect("UTC+8 offset is valid");
+    let today = Utc::now().with_timezone(&beijing).date_naive();
     let (category_brands, closing, upload_warnings) = summaries(
         &inputs.sales,
         &inputs.app_upload,
@@ -226,10 +229,11 @@ impl<const N: usize> PairCells<N> {
     }
 
     fn set(&mut self, index: usize, amount: Decimal, count: i64) {
+        let wan = to_wan(amount);
         self.counts[index] = count;
-        self.blank[index] = amount.is_zero() && count == 0;
+        self.blank[index] = wan.is_zero() && count == 0;
         if !self.blank[index] {
-            self.amounts[index] = to_wan(amount);
+            self.amounts[index] = wan;
         }
     }
 
@@ -294,27 +298,34 @@ fn write_category_table<'a, const N: usize, B>(
             category.add(shown);
             grand.add(shown);
             ws.set_row_height(row_idx, 22.0)?;
-            ws.write_string_with_format(row_idx, 0, cat, &s.text_center)?;
-            ws.write_string_with_format(row_idx, 1, brand, &s.text_left)?;
+            ws.write_string_with_format(row_idx, 0, cat, &s.normal_cells.text_center)?;
+            ws.write_string_with_format(row_idx, 1, brand, &s.normal_cells.text_left)?;
             write_row(ws, row_idx, shown, false)?;
             row_idx += 1;
         }
         // 空财务大类只有未匹配行，不再加一行与它相同的总计。
         if cat.is_empty() {
             if row_idx > start_row + 1 {
-                ws.merge_range(start_row, 0, row_idx - 1, 0, cat, &s.text_center)?;
+                ws.merge_range(
+                    start_row,
+                    0,
+                    row_idx - 1,
+                    0,
+                    cat,
+                    &s.normal_cells.text_center,
+                )?;
             }
             continue;
         }
         category.finish();
         ws.set_row_height(row_idx, 22.0)?;
-        ws.write_string_with_format(row_idx, 0, cat, &s.text_center)?;
+        ws.write_string_with_format(row_idx, 0, cat, &s.normal_cells.text_center)?;
         ws.write_string_with_format(row_idx, 1, "总计", &s.tip_row)?;
         write_row(ws, row_idx, category, true)?;
         let end_row = row_idx;
         row_idx += 1;
         if end_row > start_row {
-            ws.merge_range(start_row, 0, end_row, 0, cat, &s.text_center)?;
+            ws.merge_range(start_row, 0, end_row, 0, cat, &s.normal_cells.text_center)?;
         }
     }
     grand.finish();
@@ -411,7 +422,7 @@ fn build_summary_sheet(
         &["金额（万元）", "占比/比率"],
     )?;
 
-    let ([occur, paid, combined, unpaid], [pass, wait, fail, unup]) = m.amount_ratios();
+    let ([occur, paid, combined, unpaid], [pass, wait, fail, unup]) = m.ratios();
     for (name, values, amounts) in [
         (occur.0, occur.1, shown.occur),
         (paid.0, paid.1, shown.paid),
@@ -423,9 +434,9 @@ fn build_summary_sheet(
             s,
             name,
             amounts.columns(),
-            values.map(|(_, ratio)| ratio),
+            values,
             24.0,
-            &s.percent,
+            &s.normal_cells.percent,
         )?;
     }
     write_tip_row(&mut sheet)?;
@@ -440,9 +451,9 @@ fn build_summary_sheet(
             s,
             name,
             amounts.columns(),
-            values.map(|(_, ratio)| ratio),
+            values,
             24.0,
-            &s.percent,
+            &s.normal_cells.percent,
         )?;
     }
 
@@ -460,7 +471,9 @@ fn build_summary_sheet(
     for note in notes {
         let r = sheet.cur_row;
         sheet.ws.set_row_height(r, 28.0)?;
-        sheet.ws.merge_range(r, 0, r, 6, note, &s.text_left)?;
+        sheet
+            .ws
+            .merge_range(r, 0, r, 6, note, &s.normal_cells.text_left)?;
         sheet.cur_row += 1;
     }
 
@@ -478,10 +491,10 @@ fn write_summary_line(
 ) -> Result<(), ReportError> {
     let (r, ws) = (sheet.cur_row, &mut *sheet.ws);
     ws.set_row_height(r, height)?;
-    ws.write_string_with_format(r, 0, name, &s.text_left)?;
+    ws.write_string_with_format(r, 0, name, &s.normal_cells.text_left)?;
     for (i, (amount, companion)) in amounts.into_iter().zip(companions).enumerate() {
         let col = 1 + 2 * i as u16;
-        ws.write_with_format(r, col, amount, &s.money)?;
+        ws.write_with_format(r, col, amount, &s.normal_cells.money)?;
         ws.write_number_with_format(r, col + 1, companion, companion_fmt)?;
     }
     sheet.cur_row += 1;
@@ -549,7 +562,11 @@ fn build_category_brand_sheet(
                     &s.subtotal_text_right,
                 )
             } else {
-                (&s.money, &s.int_count, &s.text_right)
+                (
+                    &s.normal_cells.money,
+                    &s.int_count,
+                    &s.normal_cells.text_right,
+                )
             };
             cells.write_pairs(ws, row, BRAND_PAIR_COLS, money, count, blank)
         },
@@ -579,7 +596,7 @@ fn build_failed_records_sheet(
 fn build_refund_anomaly_sheet(
     wb: &mut Workbook,
     s: &StylePool,
-    refunds: &[DetailSection; 2],
+    refunds: &[(&'static str, DetailSection)],
 ) -> Result<Option<String>, ReportError> {
     let mut sheet = ReportSheetBuilder::new(wb, "异常回款明细", s)?;
     let widths = [
@@ -592,11 +609,7 @@ fn build_refund_anomaly_sheet(
         "提取规则：筛选本店核销商编且单元格为粉色填充（颜色 #FFC7CE）；重复交易参考号在前，不重复记录在后并标黄；组内升序；金额单位：元",
     )?;
 
-    for (index, (title, section)) in ["家电电脑异常回款明细", "数码异常回款明细"]
-        .into_iter()
-        .zip(refunds)
-        .enumerate()
-    {
+    for (index, (title, section)) in refunds.iter().enumerate() {
         if index > 0 {
             sheet.write_blank_row(8.0)?;
         }
@@ -651,7 +664,9 @@ fn build_occurrence_sheet(
             .enumerate()
         {
             let col = (index * OCCURRENCE_METRICS.len() + offset) as u16;
-            sheet.ws.write_with_format(r, col, value, &s.money)?;
+            sheet
+                .ws
+                .write_with_format(r, col, value, &s.normal_cells.money)?;
         }
     }
     Ok(())
@@ -763,7 +778,12 @@ fn build_closing_sheet(
                     &s.subtotal_percent,
                 )
             } else {
-                (&s.money, &s.int_count, &s.text_right, &s.percent)
+                (
+                    &s.normal_cells.money,
+                    &s.int_count,
+                    &s.normal_cells.text_right,
+                    &s.normal_cells.percent,
+                )
             };
             shown.write_pairs(ws, row, CLOSING_PAIR_COLS, money, count, blank)?;
             ws.write_number_with_format(row, 10, closing_rate(shown), percent)?;
@@ -1386,15 +1406,11 @@ mod status_tests {
             ]),
             app_refund: refund,
             dig_refund: empty_refund,
+            smart_home_refund: None,
             app_store_code: "S1".into(),
             dig_store_code: "S1".into(),
         };
-        let colors = AnomalyColors {
-            app_pink: HashSet::from([2, 3, 4, 5, 6]),
-            dig_pink: HashSet::new(),
-            invoice_yellow: HashSet::new(),
-            invoice_pink: HashSet::new(),
-        };
+        let colors = AnomalyColors::from_rows([2, 3, 4, 5, 6], [], [], [], []);
         let datasets = AnomalyDatasets::extract(&inputs, &colors).unwrap();
         let path = crate::test_support::unique_temp_path("refund-highlight").with_extension("xlsx");
         let mut wb = Workbook::new();
@@ -1955,5 +1971,114 @@ mod status_tests {
         assert_eq!(sheet.get_value((6, 8)), Some(&Data::Float(0.01)));
         assert_eq!(sheet.get_value((6, 11)), Some(&Data::Float(0.0)));
         assert_eq!(sheet.get_value((6, 10)), Some(&Data::Float(0.5)));
+    }
+
+    #[test]
+    fn pair_cells_blanks_zero_rounded_wan_with_zero_count_consistently() {
+        let row = |cells: &[&str]| -> Vec<Data> {
+            cells
+                .iter()
+                .map(|cell| Data::String((*cell).into()))
+                .collect()
+        };
+        // 正负相抵后净额 40 元（万元舍入为 0.00）且净台数 0：品牌行、大类总计、全表总计均留空。
+        let sales = SheetData::new(vec![
+            row(&["财务大类", "品牌", "补贴额", "数量", "备注", "单据日期"]),
+            row(&["冰箱", "海尔", "100", "1", "退货-原单", "2026-03-01"]),
+            row(&["冰箱", "海尔", "-60", "-1", "退货-退单", "2026-03-02"]),
+        ]);
+        let summary = ClosingSummary::from_sales(&sales).unwrap();
+        let path = crate::test_support::unique_temp_path("pair-cells-blank").with_extension("xlsx");
+        let mut wb = Workbook::new();
+        build_closing_sheet(&mut wb, &StylePool::default(), &summary).unwrap();
+        wb.save(&path).unwrap();
+        let mut book = calamine::open_workbook_auto(&path).unwrap();
+        let sheet = calamine::Reader::worksheet_range(&mut book, "国补收尾工作表").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // 行 6（海尔）、行 7（冰箱总计）、行 8（全表总计）的 1-11月(col 2,3) 与 全年(col 6,7) 均为空。
+        for r in [6, 7, 8] {
+            for c in [2, 3, 6, 7] {
+                assert!(
+                    sheet
+                        .get_value((r, c))
+                        .is_none_or(calamine::DataType::is_empty),
+                    "row {r} col {c} should be blank, got {:?}",
+                    sheet.get_value((r, c))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn refund_anomaly_sheet_renders_third_smart_home_section_with_unique_highlight() {
+        let sheet = |headers: &[&str], rows: &[&[&str]]| {
+            let mut all = vec![headers.iter().map(|v| Data::String((*v).into())).collect()];
+            for r in rows {
+                all.push(r.iter().map(|v| Data::String((*v).into())).collect());
+            }
+            SheetData::new(all)
+        };
+        let empty = |headers: &[&str]| sheet(headers, &[]);
+        let refund_headers = &["核销商编", "交易完成时间", "交易参考号"];
+        let inputs = CommonInputs {
+            sales: empty(&["财务大类", "品牌", "补贴额", "数量", "备注"]),
+            app_upload: empty(&["状态", "发票号码", "实时清分UUID", "更新时间"]),
+            dig_upload: empty(&["状态", "IMEI1", "IMEI2", "实时清分UUID", "更新时间"]),
+            invoices: empty(&[
+                "开票时间",
+                "开票类型",
+                "数电发票号码",
+                "购方名称",
+                "主要商品名称",
+                "备注信息",
+                "开票状态",
+                "匹配单据号",
+            ]),
+            app_refund: empty(refund_headers),
+            dig_refund: empty(refund_headers),
+            smart_home_refund: Some(sheet(
+                refund_headers,
+                &[
+                    &["S1", "", "UNIQ"],
+                    &["S2", "", "DUP"],
+                    &["S1", "", "DUP"],
+                    &["OTHER", "", "SKIP"],
+                ],
+            )),
+            app_store_code: "S1".into(),
+            dig_store_code: "S2".into(),
+        };
+        let colors = AnomalyColors::from_rows([], [], [2, 3, 4, 5], [], []);
+        let datasets = AnomalyDatasets::extract(&inputs, &colors).unwrap();
+        assert_eq!(datasets.refunds().len(), 3);
+        let (_, sh_section) = &datasets.refunds()[2];
+        assert_eq!(sh_section.rows().len(), 3);
+        // 重复参考号在前（不标黄），唯一参考号在后（标黄）。
+        assert_eq!(
+            (0..3)
+                .map(|i| sh_section.is_highlighted(i))
+                .collect::<Vec<_>>(),
+            vec![false, false, true]
+        );
+
+        let path = crate::test_support::unique_temp_path("refund-anom-sh").with_extension("xlsx");
+        let mut wb = Workbook::new();
+        build_refund_anomaly_sheet(&mut wb, &StylePool::default(), datasets.refunds()).unwrap();
+        wb.save(&path).unwrap();
+        let mut book = calamine::open_workbook_auto(&path).unwrap();
+        let ws = calamine::Reader::worksheet_range(&mut book, "异常回款明细").unwrap();
+        assert!(
+            ws.rows()
+                .any(|r| r.first() == Some(&Data::String("智能家居异常回款明细".into())))
+        );
+        assert!(
+            ws.rows()
+                .any(|r| r.get(2) == Some(&Data::String("UNIQ".into())))
+        );
+        assert!(
+            !ws.rows()
+                .any(|r| r.get(2) == Some(&Data::String("SKIP".into())))
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 }

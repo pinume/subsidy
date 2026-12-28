@@ -1,12 +1,10 @@
-use calamine::Data;
+use chrono::NaiveDate;
 use rust_xlsxwriter::Workbook;
 use std::path::Path;
 
 use super::data::{CellKind, CommonInputs, ReportColumn, SheetData};
-use super::excel::{
-    ReportError, ReportSheetBuilder, is_blank_cell, is_date_cell, parse_cell_datetime,
-};
-use super::reader::{HeaderMap, cell_to_string};
+use super::excel::{ReportError, ReportSheetBuilder, is_blank_cell, parse_cell_datetime};
+use super::reader::{HeaderMap, cell_to_raw_string, cell_to_string};
 use super::reconciler::TransactionReconciler;
 use super::styles::StylePool;
 use super::unique_index::UniqueIndex;
@@ -61,6 +59,7 @@ pub(crate) fn generate_with_inputs(
         &styles,
         app_refund_rows,
         dig_refund_rows,
+        inputs.smart_home_refund.as_ref(),
         app_store_code,
         dig_store_code,
     )? {
@@ -161,35 +160,45 @@ fn build_final_match_sheet(
             sheet.write_cell(cur_row, index as u16 + 1, column.kind, column.cell(row))?;
         }
 
-        let ref_num = cell_to_string(&row[s_ref_idx]);
+        // §5.1.1：参考号不作去空格或模糊匹配，按清洗明细原值精确比对。
+        let ref_num = cell_to_raw_string(&row[s_ref_idx]);
         let remark = cell_to_string(&row[s_rem_idx]);
         let rec = reconciler.reconcile(&ref_num, &remark);
 
         // Col 21, 22, 23: prefer complete, unique sales products; fall back to invoices as a group.
+        sheet.ws.write_string_with_format(
+            cur_row,
+            21,
+            rec.category(),
+            &s.normal_cells.text_center,
+        )?;
         sheet
             .ws
-            .write_string_with_format(cur_row, 21, rec.category(), &s.text_center)?;
+            .write_string_with_format(cur_row, 22, rec.brand(), &s.normal_cells.text_left)?;
         sheet
             .ws
-            .write_string_with_format(cur_row, 22, rec.brand(), &s.text_left)?;
-        sheet
-            .ws
-            .write_string_with_format(cur_row, 23, rec.model(), &s.text_left)?;
+            .write_string_with_format(cur_row, 23, rec.model(), &s.normal_cells.text_left)?;
 
         // Col 24: 状态
         sheet
             .ws
-            .write_string_with_format(cur_row, 24, rec.status, &s.text_center)?;
+            .write_string_with_format(cur_row, 24, rec.status, &s.normal_cells.text_center)?;
 
         // Col 25: 发票号
-        sheet
-            .ws
-            .write_string_with_format(cur_row, 25, rec.invoice_no, &s.text_left)?;
+        sheet.ws.write_string_with_format(
+            cur_row,
+            25,
+            rec.invoice_no,
+            &s.normal_cells.text_left,
+        )?;
 
         // Col 26: 发票是否红冲
-        sheet
-            .ws
-            .write_string_with_format(cur_row, 26, rec.red_flush_text(), &s.text_center)?;
+        sheet.ws.write_string_with_format(
+            cur_row,
+            26,
+            rec.red_flush_text(),
+            &s.normal_cells.text_center,
+        )?;
     }
 
     let mut warnings = reconciler.warnings();
@@ -240,6 +249,7 @@ fn build_store_refund_sheet(
     s: &StylePool,
     app_refund: &SheetData,
     dig_refund: &SheetData,
+    smart_home_refund: Option<&SheetData>,
     app_store_code: &str,
     dig_store_code: &str,
 ) -> Result<Option<String>, String> {
@@ -264,24 +274,152 @@ fn build_store_refund_sheet(
 
     let append_rows = |sheet: &mut ReportSheetBuilder<'_>,
                        rows: &SheetData,
-                       store_code: &str|
+                       store_codes: &[&str],
+                       file_label: &str|
      -> Result<(), String> {
         let h = &rows.header;
-        let mch_idx = h.find(&["核销商编"]).ok_or("回款明细缺少核销商编")?;
-        let columns = rows.select(fields.iter().map(String::as_str), "回款明细")?;
+        let mch_idx = h.require("核销商编", file_label)?;
+        let columns = rows.select(fields.iter().map(String::as_str), file_label)?;
 
         for row in &rows[1..] {
-            if cell_to_string(&row[mch_idx]) == store_code {
+            let merchant = cell_to_string(&row[mch_idx]);
+            if store_codes.contains(&merchant.as_str()) {
                 sheet.write_row(row, &columns)?;
             }
         }
         Ok(())
     };
 
-    append_rows(&mut sheet, app_refund, app_store_code)?;
-    append_rows(&mut sheet, dig_refund, dig_store_code)?;
+    append_rows(
+        &mut sheet,
+        app_refund,
+        &[app_store_code],
+        "回款明细家电电脑.xlsx",
+    )?;
+    append_rows(
+        &mut sheet,
+        dig_refund,
+        &[dig_store_code],
+        "回款明细数码.xlsx",
+    )?;
+    if let Some(smart_home) = smart_home_refund {
+        append_rows(
+            &mut sheet,
+            smart_home,
+            &[app_store_code, dig_store_code],
+            "回款明细智能家居.xlsx",
+        )?;
+    }
 
     Ok(sheet.take_date_warning())
+}
+
+/// 报表规则第 5.4.2 节：3.门店上传明细固定 60 列表头及列宽。
+const UPLOAD_COL_DEFS: [(&str, f64); 60] = [
+    ("实时清分UUID", 28.0),
+    ("商户号", 18.0),
+    ("商户名称", 24.0),
+    ("订单号", 28.0),
+    ("交易日期", 14.0),
+    ("交易金额", 14.0),
+    ("检索参考号", 18.0),
+    ("模版类型", 12.0),
+    ("状态", 14.0),
+    ("描述", 32.0),
+    ("提交时间", 20.0),
+    ("更新时间", 20.0),
+    ("终端号", 14.0),
+    ("分店id", 26.0),
+    ("分店名", 18.0),
+    ("所在地区", 20.0),
+    ("详细地址", 30.0),
+    ("地区编码", 12.0),
+    ("tel", 16.0),
+    ("发票号码", 24.0),
+    ("发票金额", 14.0),
+    ("购买方名称", 16.0),
+    ("图片1", 26.0),
+    ("S/N码", 24.0),
+    ("是否属于 AI 产品", 16.0),
+    ("IMEI1", 20.0),
+    ("IMEI2", 20.0),
+    ("图片1", 26.0),
+    ("图片2", 26.0),
+    ("图片3", 26.0),
+    ("图片4", 26.0),
+    ("img5", 26.0),
+    ("img6", 26.0),
+    ("img7", 26.0),
+    ("img8", 26.0),
+    ("img9", 26.0),
+    ("img10", 26.0),
+    ("img11", 26.0),
+    ("img12", 26.0),
+    ("img13", 26.0),
+    ("img14", 26.0),
+    ("img15", 26.0),
+    ("签收时间", 20.0),
+    ("remark", 20.0),
+    ("EEG", 16.0),
+    ("物流单号", 20.0),
+    ("erpOrderNum", 20.0),
+    ("ocrModify", 12.0),
+    ("modifyStatus", 14.0),
+    ("introduceInvoiceFlag", 18.0),
+    ("是否交旧", 12.0),
+    ("是否自提", 12.0),
+    ("receiverName", 16.0),
+    ("productCode", 18.0),
+    ("subsideAmt", 14.0),
+    ("productName", 28.0),
+    ("交旧品类", 16.0),
+    ("收货地址是否农村地区", 20.0),
+    ("airConditionerKitInfo", 22.0),
+    ("开票日期", 14.0),
+];
+
+fn resolve_upload_columns(
+    h: &HeaderMap,
+    is_dig: bool,
+    label: &str,
+) -> Result<Vec<ReportColumn>, String> {
+    (0..UPLOAD_COL_DEFS.len())
+        .map(|col| {
+            let optional =
+                (!is_dig && matches!(col, 25 | 26)) || (is_dig && matches!(col, 44 | 58));
+            if optional {
+                return Ok(ReportColumn::new(None, UPLOAD_COL_DEFS[col].0));
+            }
+            let index = match col {
+                22 => h.find_occurrence("图片1", 1),
+                27 => h.find_occurrence("图片1", 2),
+                31 => h.find(&["img5", "图片5"]),
+                32 => h.find(&["img6", "图片6"]),
+                56 => h.find(&["交旧品类", "oldExchangeType"]),
+                _ => h.find(&[UPLOAD_COL_DEFS[col].0]),
+            }
+            .ok_or_else(|| format!("{}: 缺少必要列 [{}]", label, UPLOAD_COL_DEFS[col].0))?;
+            let mut column = ReportColumn::new(Some(index), UPLOAD_COL_DEFS[col].0);
+            if UPLOAD_COL_DEFS[col].0 == "状态" {
+                column.kind = CellKind::CenteredText;
+            }
+            Ok(column)
+        })
+        .collect()
+}
+
+/// §5.4.1 第8项：构建`数电发票号码 → 开票日期`唯一索引，供异常开票日期兜底。
+fn build_invoice_date_index(invoices: &SheetData) -> Result<UniqueIndex<NaiveDate>, String> {
+    let inv_no = invoices.header.require("数电发票号码", "发票明细.xlsx")?;
+    let inv_time = invoices.header.require("开票时间", "发票明细.xlsx")?;
+    let mut invoice_dates = UniqueIndex::default();
+    for row in &invoices[1..] {
+        let key = cell_to_string(&row[inv_no]);
+        if let (false, Some(dt)) = (key.is_empty(), parse_cell_datetime(&row[inv_time])) {
+            invoice_dates.insert(key, dt.date());
+        }
+    }
+    Ok(invoice_dates)
 }
 
 fn build_store_upload_sheet(
@@ -295,138 +433,45 @@ fn build_store_upload_sheet(
         ReportSheetBuilder::new(wb, "3.门店上传明细（从门店银联后台每月导出后汇总）", s)?;
     sheet.set_freeze_panes(1, 0)?;
 
-    // 60 column headers and widths as defined in Section 5.4.2
-    let col_defs: [(&str, f64); 60] = [
-        ("实时清分UUID", 28.0),
-        ("商户号", 18.0),
-        ("商户名称", 24.0),
-        ("订单号", 28.0),
-        ("交易日期", 14.0),
-        ("交易金额", 14.0),
-        ("检索参考号", 18.0),
-        ("模版类型", 12.0),
-        ("状态", 14.0),
-        ("描述", 32.0),
-        ("提交时间", 20.0),
-        ("更新时间", 20.0),
-        ("终端号", 14.0),
-        ("分店id", 26.0),
-        ("分店名", 18.0),
-        ("所在地区", 20.0),
-        ("详细地址", 30.0),
-        ("地区编码", 12.0),
-        ("tel", 16.0),
-        ("发票号码", 24.0),
-        ("发票金额", 14.0),
-        ("购买方名称", 16.0),
-        ("图片1", 26.0),
-        ("S/N码", 24.0),
-        ("是否属于 AI 产品", 16.0),
-        ("IMEI1", 20.0),
-        ("IMEI2", 20.0),
-        ("图片1", 26.0),
-        ("图片2", 26.0),
-        ("图片3", 26.0),
-        ("图片4", 26.0),
-        ("img5", 26.0),
-        ("img6", 26.0),
-        ("img7", 26.0),
-        ("img8", 26.0),
-        ("img9", 26.0),
-        ("img10", 26.0),
-        ("img11", 26.0),
-        ("img12", 26.0),
-        ("img13", 26.0),
-        ("img14", 26.0),
-        ("img15", 26.0),
-        ("签收时间", 20.0),
-        ("remark", 20.0),
-        ("EEG", 16.0),
-        ("物流单号", 20.0),
-        ("erpOrderNum", 20.0),
-        ("ocrModify", 12.0),
-        ("modifyStatus", 14.0),
-        ("introduceInvoiceFlag", 18.0),
-        ("是否交旧", 12.0),
-        ("是否自提", 12.0),
-        ("receiverName", 16.0),
-        ("productCode", 18.0),
-        ("subsideAmt", 14.0),
-        ("productName", 28.0),
-        ("交旧品类", 16.0),
-        ("收货地址是否农村地区", 20.0),
-        ("airConditionerKitInfo", 22.0),
-        ("开票日期", 14.0),
-    ];
-
-    let widths: Vec<f64> = col_defs.iter().map(|(_, w)| *w).collect();
+    let widths: Vec<f64> = UPLOAD_COL_DEFS.iter().map(|(_, w)| *w).collect();
     sheet.set_column_widths(&widths)?;
 
-    let header_strs: Vec<&str> = col_defs.iter().map(|(name, _)| *name).collect();
+    let header_strs: Vec<&str> = UPLOAD_COL_DEFS.iter().map(|(name, _)| *name).collect();
     sheet.write_headers_with(&header_strs, |col| {
         [4, 7, 8, 10, 11, 12, 17, 24, 42, 47, 48, 49, 50, 51, 57, 59].contains(&col)
     })?;
 
-    // Pre-resolve column mappings for Appliance and Digital
-    let app_h = &app_up.header;
-    let dig_h = &dig_up.header;
-
-    // Build output-column index extractor parameterized by category
-    let resolve_indices =
-        |h: &HeaderMap, is_dig: bool, label: &str| -> Result<Vec<ReportColumn>, String> {
-            (0..col_defs.len())
-                .map(|col| {
-                    let optional =
-                        (!is_dig && matches!(col, 25 | 26)) || (is_dig && matches!(col, 44 | 58));
-                    if optional {
-                        return Ok(ReportColumn::new(None, col_defs[col].0));
-                    }
-                    let index = match col {
-                        22 => h.find_occurrence("图片1", 1),
-                        27 => h.find_occurrence("图片1", 2),
-                        31 => h.find(&["img5", "图片5"]),
-                        32 => h.find(&["img6", "图片6"]),
-                        56 => h.find(&["交旧品类", "oldExchangeType"]),
-                        _ => h.find(&[col_defs[col].0]),
-                    }
-                    .ok_or_else(|| format!("{}: 缺少必要列 [{}]", label, col_defs[col].0))?;
-                    let mut column = ReportColumn::new(Some(index), col_defs[col].0);
-                    if col_defs[col].0 == "状态" {
-                        column.kind = CellKind::CenteredText;
-                    }
-                    Ok(column)
-                })
-                .collect()
-        };
-
-    let app_map = resolve_indices(app_h, false, "已上传家电电脑.xlsx")?;
-    let dig_map = resolve_indices(dig_h, true, "已上传数码.xlsx")?;
-
-    // §5.4.1 第8项：异常开票日期按发票号码取发票明细的开票时间日期。
-    let inv_no = invoices.header.require("数电发票号码", "发票明细.xlsx")?;
-    let inv_time = invoices.header.require("开票时间", "发票明细.xlsx")?;
-    let mut invoice_dates = UniqueIndex::default();
-    for row in &invoices[1..] {
-        let key = cell_to_string(&row[inv_no]).trim().to_string();
-        let date = parse_cell_datetime(&row[inv_time]).map(|dt| dt.date());
-        if let (false, Some(date)) = (key.is_empty(), date) {
-            invoice_dates.insert(key, date.format("%Y-%m-%d").to_string());
-        }
-    }
+    let app_map = resolve_upload_columns(&app_up.header, false, "已上传家电电脑.xlsx")?;
+    let dig_map = resolve_upload_columns(&dig_up.header, true, "已上传数码.xlsx")?;
+    let invoice_dates = build_invoice_date_index(invoices)?;
 
     for (up, map) in [(app_up, &app_map), (dig_up, &dig_map)] {
-        let no_col = map[19].source().expect("发票号码已在 resolve_indices 校验");
-        let date_col = map[59].source().expect("开票日期已在 resolve_indices 校验");
+        let no_col = map[19]
+            .source()
+            .expect("发票号码已在 resolve_upload_columns 校验");
+        let date_col = map[59]
+            .source()
+            .expect("开票日期已在 resolve_upload_columns 校验");
         for row in &up[1..] {
             let date = &row[date_col];
-            let fixed = (!is_blank_cell(date) && !is_date_cell(date))
-                .then(|| invoice_dates.get(cell_to_string(&row[no_col]).trim()))
+            let fixed = (!is_blank_cell(date) && parse_cell_datetime(date).is_none())
+                .then(|| invoice_dates.get(&cell_to_string(&row[no_col])).copied())
                 .flatten();
             match fixed {
-                Some(fixed) => {
-                    let mut row = row.clone();
-                    row[date_col] = Data::String(fixed.clone());
-                    sheet.write_row(&row, map)?;
+                Some(fixed_date) => {
+                    let cur_row = sheet.cur_row;
+                    sheet
+                        .ws
+                        .set_row_height(cur_row, 22.0)
+                        .map_err(ReportError::from)?;
+                    for (col, column) in map[..59].iter().enumerate() {
+                        sheet.write_cell(cur_row, col as u16, column.kind, column.cell(row))?;
+                    }
+                    sheet
+                        .ws
+                        .write_datetime_with_format(cur_row, 59, fixed_date, &s.normal_cells.date)
+                        .map_err(ReportError::from)?;
+                    sheet.cur_row += 1;
                 }
                 None => {
                     sheet.write_row(row, map)?;
@@ -447,6 +492,7 @@ fn build_store_upload_sheet(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use calamine::Data;
     use calamine::{DataType, Reader, open_workbook_auto};
 
     #[test]
@@ -1522,5 +1568,240 @@ mod tests {
         // 第 57 列：交旧品类 / oldExchangeType 同义词对齐。
         assert_eq!(cell_to_string(&app[56]), "APP-OLD-CAT");
         assert_eq!(cell_to_string(&dig[56]), "DIG-OLD-CAT");
+    }
+
+    #[test]
+    fn store_refund_sheet_appends_optional_smart_home_for_both_store_codes() {
+        use crate::jobs::refund::OUTPUT_FIELDS;
+        let root = finance_fixture("finance-smart-home");
+        write_fixture(
+            &root,
+            "回款明细智能家居.xlsx",
+            &OUTPUT_FIELDS,
+            &[
+                &[
+                    ("核销商编", "89813015722APT1"),
+                    ("商品名称", "智能烟机"),
+                    ("补贴金额", "254.85"),
+                ],
+                &[
+                    ("核销商编", "89813014812B06R"),
+                    ("商品名称", "智能耳机"),
+                    ("补贴金额", "119.85"),
+                ],
+                &[
+                    ("核销商编", "OTHER"),
+                    ("商品名称", "他店商品"),
+                    ("补贴金额", "99.00"),
+                ],
+            ],
+        );
+        let path = root.join("finance.xlsx");
+        generate_store_finance_workbook(&root, &path).unwrap();
+        let mut book = open_workbook_auto(&path).unwrap();
+        let range = book
+            .worksheet_range("2.门店累计回款表（事业部财务下发，门店筛选自己的）")
+            .unwrap();
+        let rows: Vec<_> = range.rows().collect();
+        // 1 表头 + 1 家电 + 1 数码 + 2 智能家居（他店行已排除）
+        assert_eq!(rows.len(), 5);
+        let h = HeaderMap::from_header_row(rows[0]);
+        let product = h.require("商品名称", "output").unwrap();
+        assert_eq!(cell_to_string(&rows[3][product]), "智能烟机");
+        assert_eq!(cell_to_string(&rows[4][product]), "智能耳机");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn final_match_preserves_reference_and_product_whitespace_and_two_digit_year_falls_back() {
+        let root = finance_fixture("finance-raw-match-and-2digit-date");
+        write_fixture(
+            &root,
+            "银联交易明细门店.xlsx",
+            &[
+                "清算时间",
+                "交易时间",
+                "终端号",
+                "交易类型",
+                "卡号",
+                "交易金额",
+                "清算金额",
+                "手续费",
+                "T0手续费",
+                "D1手续费",
+                "流水号",
+                "检索号",
+                "卡类型",
+                "发卡行",
+                "商户号",
+                "商户名称",
+                "分店简称",
+                "商户订单号",
+                "银商订单号",
+                "交易方式",
+                "分店",
+                "优惠金额",
+                "分期手续费",
+                "付款附言",
+                "备注",
+                "买家ID",
+            ],
+            &[
+                &[("检索号", " REF-PAD "), ("备注", "")],
+                &[("检索号", "REF-PAD"), ("备注", "")],
+                &[("检索号", "REF-INV"), ("备注", "")],
+            ],
+        );
+        write_fixture(
+            &root,
+            "销售用券情况统计.xlsx",
+            &[
+                "参考号",
+                "财务大类",
+                "品牌",
+                "商品名称",
+                "匹配单据号",
+                "补贴额",
+                "数量",
+                "备注",
+            ],
+            &[&[
+                ("参考号", " REF-PAD "),
+                ("财务大类", "空调"),
+                ("品牌", "美的"),
+                ("商品名称", " 美的空调 "),
+                ("匹配单据号", "D1"),
+                ("补贴额", "100"),
+                ("数量", "1"),
+                ("备注", "已回款"),
+            ]],
+        );
+        write_fixture(
+            &root,
+            "发票明细.xlsx",
+            &[
+                "数电发票号码",
+                "开票类型",
+                "开票状态",
+                "大类",
+                "品牌",
+                "主要商品名称",
+                "匹配单据号",
+                "开票时间",
+            ],
+            &[&[
+                ("数电发票号码", "INV-2DIGIT"),
+                ("开票类型", "蓝票"),
+                ("开票状态", "开票完成"),
+                ("大类", "冰箱"),
+                ("品牌", "海尔"),
+                ("主要商品名称", " 海尔-冰箱-500 "),
+                ("匹配单据号", "D2"),
+                ("开票时间", "2026-03-30 10:00:00"),
+            ]],
+        );
+        let mut app_headers = vec![
+            "实时清分UUID",
+            "商户号",
+            "商户名称",
+            "订单号",
+            "交易日期",
+            "交易金额",
+            "检索参考号",
+            "模版类型",
+            "状态",
+            "描述",
+            "提交时间",
+            "更新时间",
+            "终端号",
+            "分店id",
+            "分店名",
+            "所在地区",
+            "详细地址",
+            "地区编码",
+            "tel",
+            "发票号码",
+            "发票金额",
+            "购买方名称",
+            "图片1",
+            "S/N码",
+            "是否属于 AI 产品",
+            "图片1",
+            "图片2",
+            "图片3",
+            "图片4",
+            "img5",
+            "img6",
+            "img7",
+            "img8",
+            "img9",
+            "img10",
+            "img11",
+            "img12",
+            "img13",
+            "img14",
+            "img15",
+            "签收时间",
+            "remark",
+            "EEG",
+            "物流单号",
+            "erpOrderNum",
+            "ocrModify",
+            "modifyStatus",
+            "introduceInvoiceFlag",
+            "是否交旧",
+            "是否自提",
+            "receiverName",
+            "productCode",
+            "subsideAmt",
+            "productName",
+            "交旧品类",
+            "收货地址是否农村地区",
+            "airConditionerKitInfo",
+            "开票日期",
+            "补贴金额",
+        ];
+        // 复用已有上传最小测试结构写出含 2 位年开票日期的上传行。
+        write_fixture(
+            &root,
+            "已上传家电电脑.xlsx",
+            &app_headers,
+            &[&[
+                ("实时清分UUID", "U1"),
+                ("商户号", "89813015722APT1"),
+                ("检索参考号", "REF-INV"),
+                ("状态", "已回款"),
+                ("发票号码", "INV-2DIGIT"),
+                ("开票日期", "26-03-30"),
+                ("补贴金额", "100"),
+            ]],
+        );
+        app_headers.clear();
+        let path = root.join("finance.xlsx");
+        generate_store_finance_workbook(&root, &path).unwrap();
+        let mut book = open_workbook_auto(&path).unwrap();
+
+        let match_sheet = book
+            .worksheet_range("最终匹配表（全部的国补发生数据上匹配）")
+            .unwrap();
+        let match_rows: Vec<_> = match_sheet.rows().collect();
+        // 行 1：" REF-PAD " 精确命中销售的 " REF-PAD "，且保留商品名称首尾空格。
+        assert_eq!(match_rows[1][21], Data::String("空调".into()));
+        assert_eq!(match_rows[1][23], Data::String(" 美的空调 ".into()));
+        // 行 2："REF-PAD" 不得误命中带空格的 " REF-PAD "。
+        assert_eq!(match_rows[2][21], Data::Empty);
+        // 行 3：发票兜底保留主要商品名称首尾空格。
+        assert_eq!(match_rows[3][23], Data::String(" 海尔-冰箱-500 ".into()));
+
+        // 3.门店上传明细："26-03-30" 不得当合法日期写出负序列号，应兜底为 2026-03-30。
+        let up_sheet = book
+            .worksheet_range("3.门店上传明细（从门店银联后台每月导出后汇总）")
+            .unwrap();
+        let up_rows: Vec<_> = up_sheet.rows().collect();
+        assert_eq!(
+            up_rows[1][59].as_date(),
+            chrono::NaiveDate::from_ymd_opt(2026, 3, 30)
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

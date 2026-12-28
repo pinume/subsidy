@@ -16,6 +16,7 @@ pub enum Category {
     UnionPay,
     RefundAppliance,
     RefundDigital,
+    RefundSmartHome,
     Receipts,
     Coupons,
 }
@@ -49,6 +50,14 @@ pub trait Job {
         ctx: &mut PipelineContext,
     ) -> Result<Rc<Table>, ProcessError> {
         self.run_in_context(input_dir, ctx).map(Rc::new)
+    }
+    /// 可选类别在源文件缺失时返回 `Ok(None)`，由调度器跳过而不视为失败。
+    fn run_optional_shared(
+        &self,
+        input_dir: &Path,
+        ctx: &mut PipelineContext,
+    ) -> Result<Option<Rc<Table>>, ProcessError> {
+        self.run_shared(input_dir, ctx).map(Some)
     }
 }
 
@@ -294,18 +303,19 @@ pub mod refund;
 pub mod unionpay;
 pub mod uploaded;
 
-static REGISTRY: [&(dyn Job + Sync); 8] = [
+static REGISTRY: [&(dyn Job + Sync); 9] = [
     &invoice::InvoiceJob,
     &uploaded::UPLOADED_DIGITAL,
     &uploaded::UPLOADED_APPLIANCE,
     &unionpay::UnionPayJob,
     &refund::REFUND_APPLIANCE,
     &refund::REFUND_DIGITAL,
+    &refund::REFUND_SMART_HOME,
     &receipts::ReceiptsJob,
     &coupons::CouponsJob,
 ];
 
-/// 按处理顺序排列的全部八类任务；`app::runner`据此批量执行。
+/// 按处理顺序排列的全部类别任务（含可选智能家居回款）；`app::runner`据此批量执行。
 pub fn registry() -> &'static [&'static (dyn Job + Sync)] {
     &REGISTRY
 }
@@ -316,7 +326,7 @@ mod tests {
     use std::str::FromStr;
 
     #[test]
-    fn registry_contains_all_eight_categories_in_processing_order() {
+    fn registry_contains_all_categories_in_processing_order() {
         let categories: Vec<_> = registry().iter().map(|job| job.category()).collect();
         assert_eq!(
             categories,
@@ -327,6 +337,7 @@ mod tests {
                 Category::UnionPay,
                 Category::RefundAppliance,
                 Category::RefundDigital,
+                Category::RefundSmartHome,
                 Category::Receipts,
                 Category::Coupons,
             ]

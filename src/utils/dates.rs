@@ -1,10 +1,17 @@
 use calamine::{ExcelDateTime, ExcelDateTimeType};
-use chrono::{NaiveDate, NaiveDateTime, Timelike};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 
 /// Excel 日期序列值（1900 日期系统）转换为日期时间，截断到秒。
-/// 复用`calamine`自身的纪元换算（含 1900 闰年 bug 修正），不重新实现该算法。
+/// 复用`calamine`自身的纪元换算（含 1900 闰年 bug 修正），不重新实现该算法；
+/// 拒绝 `NaN`/无穷/负数序列号及超出 Excel 1900 日期系统上限（9999 年）的值。
 pub fn datetime_from_serial(serial: f64) -> Option<NaiveDateTime> {
+    if !serial.is_finite() || serial < 0.0 {
+        return None;
+    }
     let datetime = ExcelDateTime::new(serial, ExcelDateTimeType::DateTime, false).as_datetime()?;
+    if datetime.year() > 9999 {
+        return None;
+    }
     datetime.with_nanosecond(0)
 }
 
@@ -21,21 +28,31 @@ pub fn parse_yyyymmdd(text: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(text, "%Y%m%d").ok()
 }
 
-/// 解析`yyyy-mm-dd`、`yyyy/mm/dd`（可选带`HH:MM:SS`时间部分）文本为日期时间；
-/// 无时间部分时以当天零点补齐。
+/// 解析`yyyy-mm-dd`、`yyyy/mm/dd`（可选带空格或`T`分隔的`HH:MM:SS`时间部分）文本为日期时间；
+/// 要求 4 位公历年份且落在 Excel 1900 日期系统有效区间（1900–9999）；无时间部分时以当天零点补齐。
 pub fn parse_date_text(text: &str) -> Option<NaiveDateTime> {
-    const DATETIME_FORMATS: &[&str] = &["%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"];
+    const DATETIME_FORMATS: &[&str] = &[
+        "%Y-%m-%d %H:%M:%S",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+    ];
     const DATE_FORMATS: &[&str] = &["%Y-%m-%d", "%Y/%m/%d"];
 
     let text = text.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() < 8 || !bytes[..4].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
     for format in DATETIME_FORMATS {
         if let Ok(dt) = NaiveDateTime::parse_from_str(text, format) {
-            return Some(dt);
+            return (1900..=9999).contains(&dt.year()).then_some(dt);
         }
     }
     for format in DATE_FORMATS {
         if let Ok(date) = NaiveDate::parse_from_str(text, format) {
-            return Some(date.and_hms_opt(0, 0, 0).unwrap());
+            return (1900..=9999)
+                .contains(&date.year())
+                .then(|| date.and_hms_opt(0, 0, 0).unwrap());
         }
     }
     None
@@ -97,5 +114,31 @@ mod tests {
     #[test]
     fn rejects_unrecognized_text() {
         assert_eq!(parse_date_text("2026年7月28日"), None);
+    }
+
+    #[test]
+    fn rejects_two_digit_negative_pre1900_years_and_invalid_serials() {
+        for bad in [
+            "26-03-30",
+            "26/03/30",
+            "-2026-03-30",
+            "+2026-03-30",
+            "1899-12-30",
+            "0026-03-30 10:00:00",
+        ] {
+            assert_eq!(parse_date_text(bad), None, "{bad}");
+        }
+        assert_eq!(
+            parse_date_text("2026-07-28T13:05:09"),
+            Some(
+                NaiveDate::from_ymd_opt(2026, 7, 28)
+                    .unwrap()
+                    .and_hms_opt(13, 5, 9)
+                    .unwrap()
+            )
+        );
+        assert_eq!(datetime_from_serial(f64::NAN), None);
+        assert_eq!(datetime_from_serial(f64::INFINITY), None);
+        assert_eq!(datetime_from_serial(-1.0), None);
     }
 }

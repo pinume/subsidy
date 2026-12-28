@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
-use super::{Category, MultiValueIndex, invoice, receipts, unionpay};
+use super::{Category, MultiValueIndex, invoice, receipts, refund, unionpay};
 use crate::model::{ProcessError, Table};
 
 /// 销售用券互斥的四类匹配结果（§10.12）。
@@ -64,6 +64,7 @@ impl MatchStats {
 #[derive(Default, Debug)]
 pub struct PipelineContext {
     tables: HashMap<Category, Rc<Table>>,
+    refund_sheets: HashMap<Category, Vec<refund::CachedBatchSheet>>,
     authority: Option<Rc<HashSet<String>>>,
     invoices: Option<Rc<MultiValueIndex>>,
     invoice_records: Option<Vec<invoice::InvoiceRecord>>,
@@ -130,6 +131,18 @@ impl PipelineContext {
 
     pub(crate) fn invoice_records(&self) -> Option<&[invoice::InvoiceRecord]> {
         self.invoice_records.as_deref()
+    }
+
+    pub(crate) fn store_refund_sheets(
+        &mut self,
+        category: Category,
+        sheets: Vec<refund::CachedBatchSheet>,
+    ) {
+        self.refund_sheets.insert(category, sheets);
+    }
+
+    pub(crate) fn refund_sheets(&self, category: Category) -> Option<&[refund::CachedBatchSheet]> {
+        self.refund_sheets.get(&category).map(Vec::as_slice)
     }
 
     /// 收款单`备注`索引，构建规则见`receipts::remark_index`。

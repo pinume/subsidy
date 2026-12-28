@@ -29,15 +29,22 @@ pub fn normalize_sales_brand(value: &str) -> String {
 
 /// 发票品牌归并：处理特殊品牌大小写/子类，并回退到销售用券标准归并。
 pub fn normalize_invoice_brand(brand: &str) -> String {
-    match brand.to_ascii_lowercase().as_str() {
-        "vivo" => "vivo".to_string(),
-        "iqoo" => "iqoo".to_string(),
-        "huawei" => "华为".to_string(),
-        "oppo" => "OPPO".to_string(),
-        "美的（小电）" | "美的（微清）" | "colmo" | "colmo厨热jx水系统" => {
-            "美的".to_string()
-        }
-        _ => normalize_sales_brand(brand),
+    if matches!(brand, "美的（小电）" | "美的（微清）") {
+        return "美的".to_string();
+    }
+    if brand.eq_ignore_ascii_case("vivo") {
+        "vivo".to_string()
+    } else if brand.eq_ignore_ascii_case("iqoo") {
+        "iqoo".to_string()
+    } else if brand.eq_ignore_ascii_case("huawei") {
+        "华为".to_string()
+    } else if brand.eq_ignore_ascii_case("oppo") {
+        "OPPO".to_string()
+    } else if brand.eq_ignore_ascii_case("colmo") || brand.eq_ignore_ascii_case("colmo厨热jx水系统")
+    {
+        "美的".to_string()
+    } else {
+        normalize_sales_brand(brand)
     }
 }
 

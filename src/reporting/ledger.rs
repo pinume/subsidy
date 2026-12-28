@@ -1,4 +1,4 @@
-//! 家电、数码台账（§6）：直接读取原始补贴明细，按商户筛选、按拨付批次分组后输出 26 列。
+//! 家电、数码、智能家居台账（§6）：直接读取原始补贴明细，按商户筛选、按拨付批次分组后输出 26 列。
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -7,8 +7,10 @@ use rust_xlsxwriter::Workbook;
 use super::excel::{ReportError, ReportSheetBuilder};
 use super::styles::StylePool;
 use crate::io::xlsx_reader::RawCell;
-use crate::jobs::refund::{self, REFUND_APPLIANCE, REFUND_DIGITAL};
-use crate::jobs::{self, MERCHANT_APPLIANCE, MERCHANT_DIGITAL, invoice, uploaded};
+use crate::jobs::refund::{self, REFUND_APPLIANCE, REFUND_DIGITAL, REFUND_SMART_HOME};
+use crate::jobs::{
+    self, Job, MERCHANT_APPLIANCE, MERCHANT_DIGITAL, PipelineContext, invoice, uploaded,
+};
 use crate::model::{ProcessError, Value};
 use crate::utils::product::normalize_sales_brand;
 
@@ -116,120 +118,182 @@ const DIGITAL: Ledger = Ledger {
     fill_invoice_details: false,
 };
 
-/// 一次台账阶段：绑定一个源目录，两份台账的源数据与发票索引都来自该目录。
+/// §6.4：智能家居家电台账套用家电台账 26 列，同义字段复用智能家居回款清洗（如`参考号`/`类别`/`发票号码`）。
+const SMART_HOME_APPLIANCE: Ledger = Ledger {
+    title: "2026年智能家居家电以旧换新活动商家交易数据台账（线下）",
+    sheet: "智能家居家电台账",
+    merchant: MERCHANT_APPLIANCE,
+    merchant_field: "核销商编",
+    fields: APPLIANCE.fields,
+    synonyms: |field| REFUND_SMART_HOME.source_synonyms(field),
+    invoice_field: "发票号",
+    fill_invoice_details: true,
+};
+
+/// §6.4：智能家居数码台账套用数码台账 26 列。
+const SMART_HOME_DIGITAL: Ledger = Ledger {
+    title: "2026年智能家居数码以旧换新活动商家交易数据台账（线下）",
+    sheet: "智能家居数码台账",
+    merchant: MERCHANT_DIGITAL,
+    merchant_field: "商户编号",
+    fields: DIGITAL.fields,
+    synonyms: DIGITAL.synonyms,
+    invoice_field: "发票号码",
+    fill_invoice_details: false,
+};
+
+/// 一次台账阶段：绑定一个源目录，各份台账的源数据与发票索引都来自该目录。
 pub(crate) struct LedgerBatch<'a> {
     input_dir: &'a Path,
-    /// 清洗阶段已成功读取的原始发票记录（避免重复读盘）。
-    cached_invoices: Option<&'a [invoice::InvoiceRecord]>,
+    /// 清洗阶段已成功读取的原始发票记录与回款批次快照（避免重复读盘）。
+    cached: Option<&'a PipelineContext>,
     /// 首次成功构建后复用。
     invoices: Option<InvoiceIndex>,
+    /// 家电订单号 → 检索参考号索引（供家电台账与智能家居家电台账共用，避免重复读盘）。
+    appliance_references: Option<HashMap<String, String>>,
 }
 
 impl<'a> LedgerBatch<'a> {
     #[cfg(test)]
     pub(crate) fn new(input_dir: &'a Path) -> Self {
-        Self::new_with_invoices(input_dir, None)
+        Self::new_with_context(input_dir, None)
     }
 
-    pub(crate) fn new_with_invoices(
+    pub(crate) fn new_with_context(
         input_dir: &'a Path,
-        cached_invoices: Option<&'a [invoice::InvoiceRecord]>,
+        cached: Option<&'a PipelineContext>,
     ) -> Self {
         Self {
             input_dir,
-            cached_invoices,
+            cached,
             invoices: None,
+            appliance_references: None,
         }
     }
 
     pub(crate) fn generate_appliance(&mut self, output: &Path) -> Result<Vec<String>, String> {
-        self.generate(&APPLIANCE, &REFUND_APPLIANCE, output)
+        self.generate_sheets(&[&APPLIANCE], &REFUND_APPLIANCE, output)
     }
 
     pub(crate) fn generate_digital(&mut self, output: &Path) -> Result<Vec<String>, String> {
-        self.generate(&DIGITAL, &REFUND_DIGITAL, output)
+        self.generate_sheets(&[&DIGITAL], &REFUND_DIGITAL, output)
     }
 
-    fn generate(
+    pub(crate) fn generate_smart_home(&mut self, output: &Path) -> Result<Vec<String>, String> {
+        self.generate_sheets(
+            &[&SMART_HOME_APPLIANCE, &SMART_HOME_DIGITAL],
+            &REFUND_SMART_HOME,
+            output,
+        )
+    }
+
+    fn generate_sheets(
         &mut self,
-        ledger: &Ledger,
+        ledgers: &[&Ledger],
         source: &refund::RefundJob,
         output: &Path,
     ) -> Result<Vec<String>, String> {
-        let mut rows = read_rows(ledger, source, self.input_dir).map_err(|e| e.to_string())?;
-        if let Some(target) = ledger.fields.iter().position(|f| *f == "品牌品类") {
-            let [name, category] = ["商品名称", "编码品类"].map(|f| position(ledger, f));
-            for row in &mut rows {
-                row[target] =
-                    brand_category(row[name].text_or_empty(), row[category].text_or_empty())
-                        .map_or(Value::Empty, Value::Text);
+        let cached_sheets = self
+            .cached
+            .and_then(|ctx| ctx.refund_sheets(source.category()));
+        let mut sheet_rows = read_rows_for_ledgers(ledgers, source, self.input_dir, cached_sheets)
+            .map_err(|e| e.to_string())?;
+        for (ledger, rows) in ledgers.iter().zip(&mut sheet_rows) {
+            if let Some(target) = ledger.fields.iter().position(|f| *f == "品牌品类") {
+                let [name, category] = ["商品名称", "编码品类"].map(|f| position(ledger, f));
+                for row in rows.iter_mut() {
+                    row[target] =
+                        brand_category(row[name].text_or_empty(), row[category].text_or_empty())
+                            .map_or(Value::Empty, Value::Text);
+                }
             }
+            fill_references(ledger, rows, self.input_dir, &mut self.appliance_references)?;
         }
-        fill_references(ledger, &mut rows, self.input_dir)?;
         // 到此处才读取发票；只缓存成功结果，失败时下一次调用重新尝试。
         let invoices = match &mut self.invoices {
             Some(index) => index,
-            empty => empty.insert(match self.cached_invoices {
-                Some(records) => InvoiceIndex::from_records(records)?,
-                None => InvoiceIndex::load(self.input_dir)?,
-            }),
+            empty => empty.insert(
+                match self.cached.and_then(PipelineContext::invoice_records) {
+                    Some(records) => InvoiceIndex::from_records(records)?,
+                    None => InvoiceIndex::load(self.input_dir)?,
+                },
+            ),
         };
-        invoices.fill(ledger, &mut rows);
-        write(ledger, &rows, output)?;
+        for (ledger, rows) in ledgers.iter().zip(&mut sheet_rows) {
+            invoices.fill(ledger, rows);
+        }
+        write_workbook(ledgers, &sheet_rows, output)?;
         Ok(Vec::new())
     }
 }
 
-fn read_rows(
-    ledger: &Ledger,
+fn read_rows_for_ledgers(
+    ledgers: &[&Ledger],
     source: &refund::RefundJob,
     input_dir: &Path,
-) -> Result<Vec<Vec<Value>>, ProcessError> {
-    let merchant_index = position(ledger, ledger.merchant_field);
-    let mut rows: Vec<Vec<Value>> = Vec::new();
-    source.for_each_batch_sheet(input_dir, |sheet| {
+    cached_sheets: Option<&[refund::CachedBatchSheet]>,
+) -> Result<Vec<Vec<Vec<Value>>>, ProcessError> {
+    let merchant_indices: Vec<usize> = ledgers
+        .iter()
+        .map(|ledger| position(ledger, ledger.merchant_field))
+        .collect();
+    let mut all_rows: Vec<Vec<Vec<Value>>> = vec![Vec::new(); ledgers.len()];
+    source.for_each_batch_sheet(input_dir, cached_sheets, |sheet| {
         let structure = |detail: String| sheet.structure_error(detail);
         let find = |names: &[&str]| jobs::resolve_synonym_column(sheet.header(), names);
-        let mut columns = Vec::with_capacity(ledger.fields.len());
-        for field in &ledger.fields {
-            let names = (ledger.synonyms)(field).unwrap_or(std::slice::from_ref(field));
-            let mut column = find(names).map_err(structure)?;
-            if column.is_none() && *field == "交易完成时间" {
-                column = find(&["交易时间"]).map_err(structure)?;
+        let mut ledger_columns: Vec<(usize, Vec<Option<u32>>)> = Vec::with_capacity(ledgers.len());
+        for (ledger, &merchant_index) in ledgers.iter().zip(&merchant_indices) {
+            let mut columns = Vec::with_capacity(ledger.fields.len());
+            for field in &ledger.fields {
+                let names = (ledger.synonyms)(field).unwrap_or(std::slice::from_ref(field));
+                let mut column = find(names).map_err(structure)?;
+                if column.is_none() && *field == "交易完成时间" {
+                    column = find(&["交易时间"]).map_err(structure)?;
+                }
+                columns.push(column);
             }
-            columns.push(column);
+            let merchant_column = columns[merchant_index]
+                .ok_or_else(|| structure(format!("缺少商户筛选字段 {}", ledger.merchant_field)))?;
+            ledger_columns.push((merchant_column as usize, columns));
         }
-        let merchant_column = columns[merchant_index]
-            .ok_or_else(|| structure(format!("缺少商户筛选字段 {}", ledger.merchant_field)))?;
 
-        for row in sheet.data_rows() {
-            if !sheet.merchant_matches(row, merchant_column, ledger.merchant) {
-                continue;
+        sheet.for_each_row(|row| {
+            let row_num = row.row_num();
+            for ((ledger, (merchant_column, columns)), rows) in
+                ledgers.iter().zip(&ledger_columns).zip(&mut all_rows)
+            {
+                if !row.merchant_matches(*merchant_column as u32, ledger.merchant) {
+                    continue;
+                }
+                let mut values = Vec::with_capacity(ledger.fields.len());
+                for (field, column) in ledger.fields.iter().zip(columns) {
+                    let value = match (*field, column) {
+                        // 由发票补充，不读取源表同名列。
+                        ("发票状态" | "品牌品类", _) => Value::Empty,
+                        ("发票头/购买方名称", _) if !ledger.fill_invoice_details => {
+                            Value::Empty
+                        }
+                        (_, Some(col)) => {
+                            cell_value(field, &row.cell(*col), sheet.file(), sheet.name(), row_num)?
+                        }
+                        (_, None) => Value::Empty,
+                    };
+                    values.push(value);
+                }
+                rows.push(values);
             }
-            let mut values = Vec::with_capacity(ledger.fields.len());
-            for (field, column) in ledger.fields.iter().zip(&columns) {
-                let value = match (*field, column) {
-                    // 由发票补充，不读取源表同名列。
-                    ("发票状态" | "品牌品类", _) => Value::Empty,
-                    ("发票头/购买方名称", _) if !ledger.fill_invoice_details => {
-                        Value::Empty
-                    }
-                    (_, Some(col)) => cell_value(
-                        field,
-                        &sheet.cell(row, *col),
-                        sheet.file(),
-                        sheet.name(),
-                        row,
-                    )?,
-                    (_, None) => Value::Empty,
-                };
-                values.push(value);
-            }
-            rows.push(values);
-        }
-        Ok(())
+            Ok(())
+        })
     })?;
     // §6.1：按拨付批次首次出现的顺序稳定分桶，批次内保持源顺序；序号读取源表并随记录保留。
+    Ok(ledgers
+        .iter()
+        .zip(all_rows)
+        .map(|(ledger, rows)| group_by_batch(ledger, rows))
+        .collect())
+}
+
+fn group_by_batch(ledger: &Ledger, rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
     let batch = position(ledger, "拨付批次");
     let mut batch_index: HashMap<String, usize> = HashMap::new();
     let mut buckets: Vec<Vec<Vec<Value>>> = Vec::new();
@@ -245,7 +309,7 @@ fn read_rows(
         };
         buckets[idx].push(row);
     }
-    Ok(buckets.into_iter().flatten().collect())
+    buckets.into_iter().flatten().collect()
 }
 
 fn position(ledger: &Ledger, field: &str) -> usize {
@@ -273,6 +337,7 @@ fn cell_value(
         "核销日期" => Ok(
             match jobs::cell_datetime_or_text(cell).unwrap_or_else(|_| original()) {
                 Value::DateTime(datetime) => Value::Date(datetime.date()),
+                Value::Text(_) => jobs::cell_date_or_text(cell).unwrap_or_else(|_| original()),
                 other => other,
             },
         ),
@@ -295,7 +360,7 @@ fn cell_value(
 }
 
 /// §6.2.3 台账识别的家电品牌写法（原写法，预转小写），避免热循环重复分配。
-const APPLIANCE_BRANDS: [(&str, &str); 23] = [
+const APPLIANCE_BRANDS: [(&str, &str); 28] = [
     ("海尔", "海尔"),
     ("卡萨帝", "卡萨帝"),
     ("统帅", "统帅"),
@@ -308,6 +373,7 @@ const APPLIANCE_BRANDS: [(&str, &str); 23] = [
     ("海信", "海信"),
     ("Vidda", "vidda"),
     ("格力", "格力"),
+    ("晶弘", "晶弘"),
     ("TCL", "tcl"),
     ("创维", "创维"),
     ("美菱", "美菱"),
@@ -319,6 +385,10 @@ const APPLIANCE_BRANDS: [(&str, &str); 23] = [
     ("方太", "方太"),
     ("小鸭", "小鸭"),
     ("科龙", "科龙"),
+    ("老板", "老板"),
+    ("沁园", "沁园"),
+    ("欧意", "欧意"),
+    ("华为", "华为"),
 ];
 
 /// §6.2.3 名称中无品牌时，仅按这些完整型号补充品牌。
@@ -406,11 +476,12 @@ fn is_blank(value: &Value) -> bool {
 }
 
 /// §6.2.4：家电`交易参考号`为空时按`商户订单号`取已上传数据的`检索参考号`；已有值不覆盖。
-/// 没有空值时不读取已上传文件。
+/// 没有空值时不读取已上传文件；首次加载后在同一 `LedgerBatch` 内复用。
 fn fill_references(
     ledger: &Ledger,
     rows: &mut [Vec<Value>],
     input_dir: &Path,
+    cache: &mut Option<HashMap<String, String>>,
 ) -> Result<(), String> {
     let Some(target) = ledger.fields.iter().position(|f| *f == "交易参考号") else {
         return Ok(());
@@ -418,8 +489,11 @@ fn fill_references(
     if !rows.iter().any(|row| is_blank(&row[target])) {
         return Ok(());
     }
-    let references =
-        uploaded::appliance_references_by_order(input_dir).map_err(|e| e.to_string())?;
+    let references = match cache {
+        Some(references) => references,
+        empty => empty
+            .insert(uploaded::appliance_references_by_order(input_dir).map_err(|e| e.to_string())?),
+    };
     let order = position(ledger, "商户订单号");
     for row in rows.iter_mut().filter(|row| is_blank(&row[target])) {
         if let Some(reference) = references.get(row[order].text_or_empty().trim()) {
@@ -494,10 +568,27 @@ impl InvoiceIndex {
     }
 }
 
-fn write(ledger: &Ledger, rows: &[Vec<Value>], output: &Path) -> Result<(), ReportError> {
+fn write_workbook(
+    ledgers: &[&Ledger],
+    sheet_rows: &[Vec<Vec<Value>>],
+    output: &Path,
+) -> Result<(), ReportError> {
     let styles = StylePool::default();
     let mut workbook = Workbook::new();
-    let mut sheet = ReportSheetBuilder::new(&mut workbook, ledger.sheet, &styles)?;
+    for (ledger, rows) in ledgers.iter().zip(sheet_rows) {
+        write_sheet(&mut workbook, &styles, ledger, rows)?;
+    }
+    workbook.save(output)?;
+    Ok(())
+}
+
+fn write_sheet(
+    workbook: &mut Workbook,
+    styles: &StylePool,
+    ledger: &Ledger,
+    rows: &[Vec<Value>],
+) -> Result<(), ReportError> {
+    let mut sheet = ReportSheetBuilder::new(workbook, ledger.sheet, styles)?;
     let last_col = ledger.fields.len() as u16 - 1;
     sheet.ws.set_column_range_width(0, last_col, 18.0)?;
     sheet.ws.set_row_height(0, 30.0)?;
@@ -514,23 +605,28 @@ fn write(ledger: &Ledger, rows: &[Vec<Value>], output: &Path) -> Result<(), Repo
             let col = col as u16;
             let ws = &mut *sheet.ws;
             match value {
-                Value::Empty => ws.write_blank(row, col, &styles.text_left)?,
+                Value::Empty => ws.write_blank(row, col, &styles.normal_cells.text_left)?,
                 Value::Text(text) => {
-                    ws.write_string_with_format(row, col, text, &styles.text_left)?
+                    ws.write_string_with_format(row, col, text, &styles.normal_cells.text_left)?
                 }
-                Value::Decimal(amount) => ws.write_with_format(row, col, *amount, &styles.money)?,
+                Value::Decimal(amount) => {
+                    ws.write_with_format(row, col, *amount, &styles.normal_cells.money)?
+                }
                 Value::Integer(number) => {
                     ws.write_with_format(row, col, *number, &styles.int_count)?
                 }
-                Value::Ratio(ratio) => ws.write_with_format(row, col, *ratio, &styles.percent)?,
-                Value::Date(date) => ws.write_with_format(row, col, date, &styles.date)?,
+                Value::Ratio(ratio) => {
+                    ws.write_with_format(row, col, *ratio, &styles.normal_cells.percent)?
+                }
+                Value::Date(date) => {
+                    ws.write_with_format(row, col, date, &styles.normal_cells.date)?
+                }
                 Value::DateTime(datetime) => {
-                    ws.write_with_format(row, col, datetime, &styles.datetime)?
+                    ws.write_with_format(row, col, datetime, &styles.normal_cells.datetime)?
                 }
             };
         }
     }
-    workbook.save(output)?;
     Ok(())
 }
 
@@ -1257,6 +1353,27 @@ mod tests {
             // 无唯一品牌只填品类；编码品类无`-`时取整格。
             ("小鸭洗衣机XQB120-TD15EVB", "A03-洗衣机", "小鸭洗衣机"),
             ("科龙空调KFR-72LW/LX1-X1A", "A04-空调", "科龙空调"),
+            (
+                "老板吸油烟机CXW-260-8359S",
+                "JZ79-智能吸油烟机",
+                "老板智能吸油烟机",
+            ),
+            (
+                "沁园净水机UR-Q3631",
+                "JZ94-智能饮水和净水机",
+                "沁园智能饮水和净水机",
+            ),
+            (
+                "欧意智能吸油烟机CXW-300-D363BT",
+                "JZ79-智能吸油烟机",
+                "欧意智能吸油烟机",
+            ),
+            (
+                "华为电视 华为智慧屏 S7 Pro 75英寸",
+                "A01-电视机",
+                "华为电视机",
+            ),
+            ("晶弘冰箱BCD-450", "A02-电冰箱", "格力电冰箱"),
             ("格兰仕洗衣机XQB120", "A03-洗衣机", "洗衣机"),
             ("海尔洗衣机美的", "A03-洗衣机", "洗衣机"),
             ("方太BCD-508W-W", "A02-电冰箱", "方太电冰箱"),
@@ -1326,6 +1443,232 @@ mod tests {
             .generate_digital(&output)
             .unwrap_err();
         assert!(error.contains("多个匹配"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn smart_home_ledger_writes_dual_sheets_with_appliance_and_digital_schemas() {
+        let dir = unique_temp_path("ledger-smart-home");
+        std::fs::create_dir_all(&dir).unwrap();
+        let headers = [
+            "端口情况",
+            "拨付批次",
+            "提交时间",
+            "商户订单号",
+            "参考号",
+            "销售企业名称",
+            "门店名称/县域编码",
+            "商户编号",
+            "核销日期",
+            "商品编码",
+            "销售金额",
+            "补贴金额",
+            "补贴比例/补贴限额",
+            "SN码",
+            "原始SN码",
+            "券号",
+            "所在地区",
+            "类别",
+            "商品名称",
+            "发票号码",
+            "物流单号",
+            "备注",
+            "ID",
+            "客户购买品类",
+        ];
+        write_book(
+            &dir.join("2026智能家居.xlsx"),
+            0,
+            &[
+                (
+                    "第一批",
+                    &headers,
+                    vec![
+                        row(&[
+                            "2026智能家居",
+                            "SH-B1",
+                            "2026-09-29 17:06:14",
+                            "ORD-APP-1",
+                            "REF-APP-1",
+                            "北国商城",
+                            "130104-桥西区",
+                            MERCHANT_APPLIANCE,
+                            "20260901",
+                            "6937241126982",
+                            "1699",
+                            "254.85",
+                            "0.15",
+                            "|SN-APP",
+                            "SN-APP",
+                            "Q-APP",
+                            "智能家居-石家庄",
+                            "JZ94-智能饮水和净水机",
+                            "卡萨帝净水CKC1200",
+                            "INV-APP-1",
+                            "",
+                            "",
+                            "ID-APP-1",
+                            "净水",
+                        ]),
+                        // 参考号为空，验证 §6.2.4 从家电已上传补空。
+                        row(&[
+                            "2026智能家居",
+                            "SH-B1",
+                            "2026-09-29 17:06:20",
+                            "ORD-APP-2",
+                            "",
+                            "北国商城",
+                            "130104-桥西区",
+                            MERCHANT_APPLIANCE,
+                            "20260902",
+                            "6913356002793",
+                            "1950",
+                            "292.5",
+                            "0.15",
+                            "|SN-APP2",
+                            "SN-APP2",
+                            "Q-APP2",
+                            "智能家居-石家庄",
+                            "JZ93-智能燃气灶",
+                            "老板燃气灶",
+                            "INV-APP-2",
+                            "",
+                            "",
+                            "ID-APP-2",
+                            "燃气灶",
+                        ]),
+                        row(&[
+                            "2026智能家居",
+                            "SH-B1",
+                            "2026-11-13 14:46:26",
+                            "ORD-DIG-1",
+                            "REF-DIG-1",
+                            "北国商城",
+                            "130108-裕华区",
+                            MERCHANT_DIGITAL,
+                            "20261107",
+                            "6932169398459",
+                            "799",
+                            "119.85",
+                            "0.15",
+                            "|SN-DIG",
+                            "SN-DIG",
+                            "Q-DIG",
+                            "智能家居-石家庄",
+                            "JZ33-智能耳机",
+                            "OPPO耳机",
+                            "INV-DIG-1",
+                            "",
+                            "",
+                            "ID-DIG-1",
+                            "耳机",
+                        ]),
+                        row(&[
+                            "2026智能家居",
+                            "SH-B1",
+                            "2026-11-13 14:46:26",
+                            "ORD-OTHER",
+                            "REF-OTHER",
+                            "北国商城",
+                            "130108-裕华区",
+                            "89813015722APU8",
+                            "20261107",
+                            "6932169398459",
+                            "799",
+                            "119.85",
+                            "0.15",
+                            "SN-O",
+                            "SN-O",
+                            "Q-O",
+                            "石家庄",
+                            "JZ33-智能耳机",
+                            "他店",
+                            "INV-O",
+                            "",
+                            "",
+                            "ID-O",
+                            "耳机",
+                        ]),
+                    ],
+                ),
+                ("汇总", &["商户编号"], vec![row(&[MERCHANT_APPLIANCE])]),
+            ],
+        );
+        write_invoices(
+            &dir,
+            "发票_20261228.xlsx",
+            &[
+                ("INV-APP-1", "买方甲", "1699.00", "已红冲"),
+                ("INV-APP-2", "买方乙", "1950.00", "开票完成"),
+                ("INV-DIG-1", "买方丙", "799.00", "开票完成"),
+            ],
+        );
+        write_uploads(
+            &dir.join("MER_89813015722APT1_20261228_yjhx.xlsx"),
+            &[("自主品类", &[("ORD-APP-2", "REF-FROM-UP")])],
+        );
+
+        let output = dir.join("智能家居台账.xlsx");
+        LedgerBatch::new(&dir).generate_smart_home(&output).unwrap();
+
+        let mut book: calamine::Xlsx<_> = calamine::open_workbook(&output).unwrap();
+        assert_eq!(book.sheet_names(), ["智能家居家电台账", "智能家居数码台账"]);
+
+        // Sheet 1：智能家居家电台账（套用家电台账 26 列）
+        let app_rows: Vec<Vec<Data>> = book
+            .worksheet_range("智能家居家电台账")
+            .unwrap()
+            .rows()
+            .map(<[Data]>::to_vec)
+            .collect();
+        assert_eq!(text(&app_rows[0][0]), SMART_HOME_APPLIANCE.title);
+        assert_eq!(
+            app_rows[1].iter().map(text).collect::<Vec<_>>(),
+            APPLIANCE.fields
+        );
+        assert_eq!(app_rows.len(), 4);
+        let app_col = |f| position(&SMART_HOME_APPLIANCE, f);
+        assert_eq!(text(&app_rows[2][app_col("发票状态")]), "已红冲");
+        assert_eq!(
+            text(&app_rows[2][app_col("品牌品类")]),
+            "海尔智能饮水和净水机"
+        );
+        assert_eq!(text(&app_rows[2][app_col("交易参考号")]), "REF-APP-1");
+        assert_eq!(text(&app_rows[2][app_col("核销商编")]), MERCHANT_APPLIANCE);
+        assert_eq!(app_rows[2][app_col("发票金额")], Data::Float(1699.0));
+        assert_eq!(text(&app_rows[2][app_col("发票头/购买方名称")]), "买方甲");
+        assert_eq!(app_rows[2][app_col("补贴比例")], Data::Float(0.15));
+        assert_eq!(app_rows[2][app_col("创建时间")], Data::Empty);
+        assert_eq!(app_rows[2][app_col("交易完成时间")], Data::Empty);
+        // 第 2 条：参考号从已上传补齐；老板按 §6.2.3 提取品牌与品类。
+        assert_eq!(text(&app_rows[3][app_col("交易参考号")]), "REF-FROM-UP");
+        assert_eq!(text(&app_rows[3][app_col("品牌品类")]), "老板智能燃气灶");
+        assert_eq!(app_rows[3][app_col("发票金额")], Data::Float(1950.0));
+
+        // Sheet 2：智能家居数码台账（套用数码台账 26 列）
+        let dig_rows: Vec<Vec<Data>> = book
+            .worksheet_range("智能家居数码台账")
+            .unwrap()
+            .rows()
+            .map(<[Data]>::to_vec)
+            .collect();
+        assert_eq!(text(&dig_rows[0][0]), SMART_HOME_DIGITAL.title);
+        assert_eq!(
+            dig_rows[1].iter().map(text).collect::<Vec<_>>(),
+            DIGITAL.fields
+        );
+        assert_eq!(dig_rows.len(), 3);
+        let dig_col = |f| position(&SMART_HOME_DIGITAL, f);
+        assert_eq!(text(&dig_rows[2][dig_col("商户编号")]), MERCHANT_DIGITAL);
+        assert_eq!(text(&dig_rows[2][dig_col("发票头/购买方名称")]), "买方丙");
+        assert_eq!(text(&dig_rows[2][dig_col("券号/数据唯一标识")]), "Q-DIG");
+        assert_eq!(
+            dig_rows[2][dig_col("核销日期")]
+                .as_date()
+                .map(|d| d.to_string()),
+            Some("2026-11-07".to_string())
+        );
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

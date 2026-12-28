@@ -126,7 +126,7 @@ impl SheetData {
     /// 清洗层保留重复导出：同一非空键只保留`更新时间`最新的数据行（重新提交后以最新为准），
     /// 最新时间相同的行都保留，由调用方按各自规则处理；没有更新时间视为最旧，键为空的行全部保留。
     /// 按源顺序返回。
-    pub fn latest_rows(&self, key_idx: usize, updated_idx: usize) -> Vec<&Vec<Data>> {
+    fn latest_rows(&self, key_idx: usize, updated_idx: usize) -> Vec<&Vec<Data>> {
         fn cell(row: &[Data], idx: usize) -> &Data {
             row.get(idx).unwrap_or(&Data::Empty)
         }
@@ -254,18 +254,28 @@ pub(crate) struct CommonInputs {
     pub invoices: SheetData,
     pub app_refund: SheetData,
     pub dig_refund: SheetData,
+    pub smart_home_refund: Option<SheetData>,
     pub app_store_code: String,
     pub dig_store_code: String,
 }
 
 impl CommonInputs {
+    #[cfg(test)]
     pub fn load(input: &Path) -> Result<Self, String> {
+        let include_smart_home = input.join("回款明细智能家居.xlsx").exists();
+        Self::load_with_smart_home(input, include_smart_home)
+    }
+
+    pub fn load_with_smart_home(input: &Path, include_smart_home: bool) -> Result<Self, String> {
         let sales = SheetData::load(&input.join("销售用券情况统计.xlsx"))?;
         let app_upload = SheetData::load(&input.join("已上传家电电脑.xlsx"))?;
         let dig_upload = SheetData::load(&input.join("已上传数码.xlsx"))?;
         let invoices = SheetData::load(&input.join("发票明细.xlsx"))?;
         let app_refund = SheetData::load(&input.join("回款明细家电电脑.xlsx"))?;
         let dig_refund = SheetData::load(&input.join("回款明细数码.xlsx"))?;
+        let smart_home_refund = include_smart_home
+            .then(|| SheetData::load(&input.join("回款明细智能家居.xlsx")))
+            .transpose()?;
         let app_store_code =
             extract_unique_merchant_code(&app_upload, &app_upload.header, "已上传家电电脑.xlsx")?;
         let dig_store_code =
@@ -277,6 +287,7 @@ impl CommonInputs {
             invoices,
             app_refund,
             dig_refund,
+            smart_home_refund,
             app_store_code,
             dig_store_code,
         })
@@ -326,5 +337,31 @@ mod tests {
             .as_ref()
             .unwrap();
         assert!(std::ptr::eq(inputs, second));
+    }
+
+    #[test]
+    fn load_with_smart_home_false_ignores_stale_smart_home_file_on_disk() {
+        let root = unique_temp_path("shared-reports-ignore-stale-sh");
+        std::fs::create_dir(&root).unwrap();
+        for name in [
+            "销售用券情况统计.xlsx",
+            "已上传家电电脑.xlsx",
+            "已上传数码.xlsx",
+            "发票明细.xlsx",
+            "回款明细家电电脑.xlsx",
+            "回款明细数码.xlsx",
+            "回款明细智能家居.xlsx",
+        ] {
+            let mut book = rust_xlsxwriter::Workbook::new();
+            let sheet = book.add_worksheet();
+            sheet.write_string(0, 0, "商户号").unwrap();
+            sheet.write_string(1, 0, "001").unwrap();
+            book.save(root.join(name)).unwrap();
+        }
+        let inputs = CommonInputs::load_with_smart_home(&root, false).unwrap();
+        assert!(inputs.smart_home_refund.is_none());
+        let with_sh = CommonInputs::load_with_smart_home(&root, true).unwrap();
+        assert!(with_sh.smart_home_refund.is_some());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

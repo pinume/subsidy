@@ -116,14 +116,14 @@ impl SourceColumns {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct CouponRecord {
-    pub(crate) doc_no: String,
-    pub(crate) doc_date: Value,
-    pub(crate) product_name: String,
-    pub(crate) brand: String,
-    pub(crate) finance_category: String,
-    pub(crate) subsidy: Decimal,
-    pub(crate) summary: String,
+struct CouponRecord {
+    doc_no: String,
+    doc_date: Value,
+    product_name: String,
+    brand: String,
+    finance_category: String,
+    subsidy: Decimal,
+    summary: String,
 }
 
 pub struct CouponsJob;
@@ -297,7 +297,7 @@ fn quantity_of(subsidy: Decimal) -> i64 {
 }
 
 /// 销售用券情况统计对账器：封装参考号修正表与权威校验、发票/收款单单据号关联、品类路由与多阶段备注级联
-pub(crate) struct SalesCouponReconciler<'a> {
+struct SalesCouponReconciler<'a> {
     reference_fixes: &'a MultiValueIndex,
     authority: &'a HashSet<String>,
     invoice_index: &'a MultiValueIndex,
@@ -308,7 +308,7 @@ pub(crate) struct SalesCouponReconciler<'a> {
 }
 
 impl<'a> SalesCouponReconciler<'a> {
-    pub(crate) fn new(
+    fn new(
         reference_fixes: &'a MultiValueIndex,
         authority: &'a HashSet<String>,
         invoice_index: &'a MultiValueIndex,
@@ -327,7 +327,7 @@ impl<'a> SalesCouponReconciler<'a> {
         }
     }
 
-    pub(crate) fn reconcile_record(&mut self, record: CouponRecord) -> Row {
+    fn reconcile_record(&mut self, record: CouponRecord) -> Row {
         let quantity = quantity_of(record.subsidy);
         let match_doc_no = build_match_doc_no(&record.doc_date, &record.doc_no);
         // §10.6：优先按匹配单据号查参考号修正表（命中即直接采用，不经银联权威集过滤）；未命中时回退摘要提取。
@@ -512,6 +512,11 @@ fn load_reference_fixes(input_dir: &Path) -> Result<MultiValueIndex, ProcessErro
     }
 
     let mut rows = parse_csv_rows(text)
+        .map_err(|detail| ProcessError::Structure {
+            file: file.clone(),
+            sheet: String::new(),
+            detail,
+        })?
         .into_iter()
         .filter(|row| row.iter().any(|cell| !cell.trim().is_empty()));
     let Some(header_row) = rows.next() else {
@@ -540,13 +545,15 @@ fn load_reference_fixes(input_dir: &Path) -> Result<MultiValueIndex, ProcessErro
     Ok(index)
 }
 
-/// 轻量 RFC-4180 CSV 解析：支持 `\r\n`/`\n`、双引号字段与 `""` 转义。
-fn parse_csv_rows(content: &str) -> Vec<Vec<String>> {
+/// 轻量 RFC-4180 CSV 解析：支持 `\r\n`/`\n`、双引号字段与 `""` 转义；
+/// 遇到未闭合双引号或闭合引号后存在非法字符时报错，避免静默丢行。
+fn parse_csv_rows(content: &str) -> Result<Vec<Vec<String>>, String> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
     let mut chars = content.chars().peekable();
     let mut in_quotes = false;
+    let mut after_closing_quote = false;
 
     while let Some(ch) = chars.next() {
         if in_quotes {
@@ -556,14 +563,44 @@ fn parse_csv_rows(content: &str) -> Vec<Vec<String>> {
                     field.push('"');
                 } else {
                     in_quotes = false;
+                    after_closing_quote = true;
                 }
             } else {
                 field.push(ch);
             }
             continue;
         }
+        if after_closing_quote {
+            match ch {
+                ',' => {
+                    row.push(std::mem::take(&mut field));
+                    after_closing_quote = false;
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                    after_closing_quote = false;
+                }
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                    after_closing_quote = false;
+                }
+                ' ' | '\t' => {}
+                other => {
+                    return Err(format!("CSV 格式异常：闭合引号后出现意外字符 '{other}'"));
+                }
+            }
+            continue;
+        }
         match ch {
-            '"' if field.is_empty() => in_quotes = true,
+            '"' if field.trim().is_empty() => {
+                field.clear();
+                in_quotes = true;
+            }
             ',' => {
                 row.push(std::mem::take(&mut field));
             }
@@ -581,11 +618,14 @@ fn parse_csv_rows(content: &str) -> Vec<Vec<String>> {
             _ => field.push(ch),
         }
     }
-    if !field.is_empty() || !row.is_empty() {
+    if in_quotes {
+        return Err("CSV 格式异常：存在未闭合的双引号".to_string());
+    }
+    if !field.is_empty() || !row.is_empty() || after_closing_quote {
         row.push(field);
         rows.push(row);
     }
-    rows
+    Ok(rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -655,12 +695,11 @@ mod tests {
     use rust_xlsxwriter::Workbook;
 
     use super::*;
-    use crate::jobs::{invoice, receipts, refund, unionpay, uploaded};
-    use std::rc::Rc;
-
-    const MERCHANT_DIGITAL: &str = "89813014812B06R";
-    const MERCHANT_APPLIANCE: &str = "89813015722APT1";
+    use crate::jobs::{
+        MERCHANT_APPLIANCE, MERCHANT_DIGITAL, invoice, receipts, refund, unionpay, uploaded,
+    };
     use crate::test_support::unique_temp_path;
+    use std::rc::Rc;
 
     fn authority_of(values: &[&str]) -> HashSet<String> {
         values.iter().map(ToString::to_string).collect()
@@ -2280,6 +2319,35 @@ mod tests {
 
         // 缺必需列：结构异常
         std::fs::write(dir.join("参考号修正.csv"), "单据号,参考号\nA,123\n").unwrap();
+        let err = load_reference_fixes(&dir).unwrap_err();
+        assert!(matches!(err, ProcessError::Structure { .. }), "{err}");
+
+        // 带引号、含逗号、"" 转义与逗号后带空格的引号字段都能正确解析。
+        std::fs::write(
+            dir.join("参考号修正.csv"),
+            "单据号,参考号,匹配参考号\r\n\"A,1\", \"19068987590N\", \"260802\"\"Z1\"\r\n",
+        )
+        .unwrap();
+        let fixes = load_reference_fixes(&dir).unwrap();
+        assert_eq!(
+            fixes.resolve(Some("260802\"Z1")),
+            PriorityOutcome::Unique("19068987590N".into())
+        );
+
+        // 未闭合双引号与闭合引号后非法字符必须报结构异常，不得静默丢行。
+        std::fs::write(
+            dir.join("参考号修正.csv"),
+            "单据号,参考号,匹配参考号\n\"A,19068987590N,260802Z1\nB,19068987591N,260802Z2\n",
+        )
+        .unwrap();
+        let err = load_reference_fixes(&dir).unwrap_err();
+        assert!(matches!(err, ProcessError::Structure { .. }), "{err}");
+
+        std::fs::write(
+            dir.join("参考号修正.csv"),
+            "单据号,参考号,匹配参考号\n\"A\"x,19068987590N,260802Z1\n",
+        )
+        .unwrap();
         let err = load_reference_fixes(&dir).unwrap_err();
         assert!(matches!(err, ProcessError::Structure { .. }), "{err}");
 

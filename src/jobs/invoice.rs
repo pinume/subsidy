@@ -233,7 +233,6 @@ fn brand_from_unseparated_name(name: &str) -> String {
         "空调美的" => return "美的".to_string(),
         _ => {}
     }
-    let lower_name = name.to_ascii_lowercase();
     [
         "OPPO",
         "vivo",
@@ -270,7 +269,10 @@ fn brand_from_unseparated_name(name: &str) -> String {
         "老板",
     ]
     .into_iter()
-    .find(|brand| lower_name.starts_with(&brand.to_ascii_lowercase()))
+    .find(|brand| {
+        name.get(..brand.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(brand))
+    })
     .map(normalize_invoice_brand)
     .unwrap_or_default()
 }
@@ -404,7 +406,7 @@ impl Job for InvoiceJob {
 /// 仅纳入`开票类型=蓝票`且`开票状态=开票完成`、且`匹配单据号`与`数电发票号码`均非空的记录；
 /// 开票类型与状态去除首尾空白后比较。多个不同候选由调用方判为歧义留空。
 #[derive(Debug, Default)]
-pub(crate) struct BlueInvoiceCandidates(HashMap<String, Vec<String>>);
+pub(crate) struct BlueInvoiceCandidates(MultiValueIndex);
 
 impl BlueInvoiceCandidates {
     pub(crate) fn add(
@@ -421,32 +423,17 @@ impl BlueInvoiceCandidates {
         {
             return;
         }
-        push_distinct(self.0.entry(document.to_string()).or_default(), invoice_no);
+        self.0.insert(document, invoice_no);
     }
 
     /// 该`匹配单据号`唯一的有效蓝票号码；无候选或多个候选（歧义）时为`None`，不任选。
     pub(crate) fn unique(&self, document: &str) -> Option<&str> {
-        match self.0.get(document).map(Vec::as_slice) {
-            Some([only]) => Some(only.as_str()),
-            _ => None,
-        }
+        self.0.unique(document)
     }
 
     /// `匹配单据号 → 候选号码`索引，歧义由`MultiValueIndex`判定并计数。
-    pub(crate) fn into_index(self) -> MultiValueIndex {
-        let mut index = MultiValueIndex::new();
-        for (document, candidates) in self.0 {
-            for invoice_no in candidates {
-                index.insert(document.clone(), invoice_no);
-            }
-        }
-        index
-    }
-}
-
-fn push_distinct(values: &mut Vec<String>, value: &str) {
-    if !values.iter().any(|v| v == value) {
-        values.push(value.to_string());
+    fn into_index(self) -> MultiValueIndex {
+        self.0
     }
 }
 

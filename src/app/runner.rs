@@ -8,42 +8,59 @@ use crate::jobs::{self, Job};
 use crate::model::{ProcessError, Table};
 use crate::reporting::summary_data::AnomalyColors;
 
-/// 按注册顺序依次执行全部八类数据；单个类别失败或 panic 不中断其余类别，
+/// 按注册顺序依次执行全部数据类别（含可选智能家居回款）；单个类别失败或 panic 不中断其余类别，
 /// 逐项报告各自的成功或失败结果。
 pub fn run_all(input_dir: &Path) -> Result<bool, ProcessError> {
     let cleaned = ensure_output_dir(input_dir)?;
     let _lock = acquire_run_lock(&cleaned)?;
-    let (cleaning_ok, colors, ctx) = clean_all(input_dir);
+    let (cleaning_ok, has_smart_home_refund, colors, ctx) = clean_all(input_dir);
     let reports_ok = super::reports::run_all(
         input_dir,
         &cleaned,
         cleaning_ok,
+        has_smart_home_refund,
         &colors,
-        ctx.invoice_records(),
+        Some(&ctx),
     );
     Ok(cleaning_ok && reports_ok)
 }
 
-fn clean_all(input_dir: &Path) -> (bool, AnomalyColors, jobs::PipelineContext) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobOutcome {
+    Succeeded,
+    Skipped,
+    Failed,
+}
+
+fn clean_all(input_dir: &Path) -> (bool, bool, AnomalyColors, jobs::PipelineContext) {
     let mut ctx = jobs::PipelineContext::new();
     let mut colors = AnomalyColors::default();
     let registry = jobs::registry();
-    let mut succeeded = 0;
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut has_smart_home_refund = false;
 
     for job in registry {
-        if execute(*job, input_dir, &mut ctx, &mut colors) {
-            succeeded += 1;
+        match execute(*job, input_dir, &mut ctx, &mut colors) {
+            JobOutcome::Succeeded => {
+                succeeded += 1;
+                if job.category() == jobs::Category::RefundSmartHome {
+                    has_smart_home_refund = true;
+                }
+            }
+            JobOutcome::Skipped => {}
+            JobOutcome::Failed => failed += 1,
         }
     }
 
     println!("--------------------------------------------------");
     println!(
         "全部类别执行完毕：共 {} 项，成功 {}，失败 {}。",
-        registry.len(),
+        succeeded + failed,
         succeeded,
-        registry.len() - succeeded
+        failed
     );
-    (succeeded == registry.len(), colors, ctx)
+    (failed == 0, has_smart_home_refund, colors, ctx)
 }
 
 fn execute(
@@ -51,21 +68,25 @@ fn execute(
     input_dir: &Path,
     ctx: &mut jobs::PipelineContext,
     colors: &mut AnomalyColors,
-) -> bool {
+) -> JobOutcome {
     let title = job.title();
     let outcome = process(job, input_dir, ctx, colors);
 
     match outcome {
-        Ok(path) => {
+        Ok(Some(path)) => {
             println!("[{title}] 处理成功：{}", path.display());
             if job.category() == jobs::Category::Coupons {
                 ctx.print_stats();
             }
-            true
+            JobOutcome::Succeeded
+        }
+        Ok(None) => {
+            println!("[{title}] 未找到同年份源文件，跳过。");
+            JobOutcome::Skipped
         }
         Err(error) => {
             println!("[{title}] 处理失败：{error}");
-            false
+            JobOutcome::Failed
         }
     }
 }
@@ -75,13 +96,17 @@ fn process(
     input_dir: &Path,
     ctx: &mut jobs::PipelineContext,
     colors: &mut AnomalyColors,
-) -> Result<PathBuf, ProcessError> {
+) -> Result<Option<PathBuf>, ProcessError> {
     // 用 catch_unwind 隔离单个任务的 panic，避免其中断批量执行或整个程序。
     panic::catch_unwind(AssertUnwindSafe(|| {
-        let table = job.run_shared(input_dir, ctx)?;
+        let Some(table) = job.run_optional_shared(input_dir, ctx)? else {
+            let output_dir = ensure_output_dir(input_dir)?;
+            remove_stale_xlsx(&output_dir, job.output_stem())?;
+            return Ok(None);
+        };
         let path = publish(job, input_dir, &table)?;
         colors.record_table(job.category(), &table);
-        Ok(path)
+        Ok(Some(path))
     }))
     .unwrap_or_else(|payload| {
         Err(ProcessError::Read(format!(
@@ -89,6 +114,15 @@ fn process(
             panic_message(payload.as_ref())
         )))
     })
+}
+
+pub(super) fn remove_stale_xlsx(dir: &Path, stem: &str) -> Result<(), ProcessError> {
+    let path = dir.join(format!("{stem}.xlsx"));
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn publish(job: &dyn Job, input_dir: &Path, table: &Table) -> Result<PathBuf, ProcessError> {
@@ -196,11 +230,76 @@ mod tests {
                 assert!(
                     process(&SampleJob(false), &input, &mut ctx, &mut colors)
                         .unwrap()
+                        .unwrap()
                         .is_file()
                 );
                 assert_eq!(std::fs::read_dir(&output).unwrap().count(), 2);
                 std::fs::remove_dir_all(base).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn skipped_optional_job_removes_stale_output_while_failure_preserves_it() {
+        struct OptionalSampleJob(Result<Option<()>, &'static str>);
+        impl Job for OptionalSampleJob {
+            fn category(&self) -> jobs::Category {
+                jobs::Category::RefundSmartHome
+            }
+            fn title(&self) -> &'static str {
+                "optional-sample"
+            }
+            fn output_stem(&self) -> &'static str {
+                "回款明细智能家居"
+            }
+            fn run_in_context(
+                &self,
+                _: &Path,
+                _: &mut jobs::PipelineContext,
+            ) -> Result<Table, ProcessError> {
+                unreachable!()
+            }
+            fn run_optional_shared(
+                &self,
+                _: &Path,
+                _: &mut jobs::PipelineContext,
+            ) -> Result<Option<std::rc::Rc<Table>>, ProcessError> {
+                match self.0 {
+                    Ok(None) => Ok(None),
+                    Err(msg) => Err(ProcessError::Read(msg.into())),
+                    Ok(Some(())) => unreachable!(),
+                }
+            }
+        }
+
+        let base = unique_temp_path("runner-stale-optional");
+        let input = base.join("input");
+        std::fs::create_dir_all(&input).unwrap();
+        let output = ensure_output_dir(&input).unwrap();
+        let stale = output.join("回款明细智能家居.xlsx");
+        std::fs::write(&stale, b"old smart home").unwrap();
+
+        let mut ctx = jobs::PipelineContext::new();
+        let mut colors = AnomalyColors::default();
+        // 失败路径必须保留旧文件。
+        assert!(
+            process(
+                &OptionalSampleJob(Err("boom")),
+                &input,
+                &mut ctx,
+                &mut colors
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&stale).unwrap(), b"old smart home");
+
+        // 明确跳过（Ok(None)）时清理过期产物。
+        assert!(
+            process(&OptionalSampleJob(Ok(None)), &input, &mut ctx, &mut colors)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!stale.exists());
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

@@ -6,7 +6,8 @@ use crate::io::{
     paths::{REPORT_DIR, sibling_output_dir, validate_output_dir},
     publisher,
 };
-use crate::jobs::invoice::InvoiceRecord;
+use crate::jobs::PipelineContext;
+use crate::jobs::refund::smart_home_source_file;
 use crate::model::ProcessError;
 use crate::reporting::{
     data::CommonInputs, finance_wb, ledger::LedgerBatch, summary_data::AnomalyColors, summary_wb,
@@ -16,8 +17,9 @@ pub(super) fn run_all(
     input: &Path,
     cleaned: &Path,
     cleaning_ok: bool,
+    has_smart_home_refund: bool,
     colors: &AnomalyColors,
-    cached_invoices: Option<&[InvoiceRecord]>,
+    cached: Option<&PipelineContext>,
 ) -> bool {
     let output = match sibling_output_dir(input, REPORT_DIR) {
         Ok(dir) => dir,
@@ -39,7 +41,7 @@ pub(super) fn run_all(
         };
         all_ok &= attempt(input, &output, stem, |path| {
             let inputs = common_inputs
-                .get_or_init(|| CommonInputs::load(cleaned))
+                .get_or_init(|| CommonInputs::load_with_smart_home(cleaned, has_smart_home_refund))
                 .as_ref()
                 .map_err(Clone::clone)?;
             if is_summary {
@@ -49,14 +51,29 @@ pub(super) fn run_all(
             }
         });
     }
-    // 台账直接读取原始补贴明细，发票优先复用清洗阶段已读记录。
-    let mut ledgers = LedgerBatch::new_with_invoices(input, cached_invoices);
+    // 台账优先复用清洗阶段已读原始回款快照与发票记录，缺失时自行读盘。
+    let mut ledgers = LedgerBatch::new_with_context(input, cached);
     all_ok &= attempt(input, &output, "家电台账", |path| {
         ledgers.generate_appliance(path)
     });
     all_ok &= attempt(input, &output, "数码台账", |path| {
         ledgers.generate_digital(path)
     });
+    match smart_home_source_file(input) {
+        Ok(None) => {
+            if let Err(error) = validate_output_dir(input)
+                .and_then(|()| super::runner::remove_stale_xlsx(&output, "智能家居台账"))
+            {
+                println!("[智能家居台账] 清理过期报表失败：{error}");
+                all_ok = false;
+            }
+        }
+        Ok(Some(_)) | Err(_) => {
+            all_ok &= attempt(input, &output, "智能家居台账", |path| {
+                ledgers.generate_smart_home(path)
+            });
+        }
+    }
     all_ok
 }
 
@@ -141,6 +158,7 @@ mod tests {
             &input,
             &cleaned,
             true,
+            false,
             &AnomalyColors::default(),
             None
         ));
@@ -182,6 +200,7 @@ mod tests {
             &input,
             &root.join("国补明细"),
             true,
+            false,
             &AnomalyColors::default(),
             None
         ));
@@ -221,6 +240,7 @@ mod tests {
         assert!(!run_all(
             &input,
             &cleaned,
+            false,
             false,
             &AnomalyColors::default(),
             None
@@ -292,5 +312,41 @@ mod tests {
             b"new report"
         );
         std::fs::remove_dir_all(output).unwrap();
+    }
+
+    #[test]
+    fn missing_smart_home_source_removes_stale_smart_home_ledger() {
+        let root = unique_temp_path("report-stale-smart-home");
+        let input = root.join("raw");
+        let reports = root.join(REPORT_DIR);
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::create_dir_all(&reports).unwrap();
+        let stale = reports.join("智能家居台账.xlsx");
+        std::fs::write(&stale, b"old smart home ledger").unwrap();
+
+        // 无智能家居源文件时跳过生成并清理旧智能家居台账。
+        run_all(
+            &input,
+            &root.join("国补明细"),
+            false,
+            false,
+            &AnomalyColors::default(),
+            None,
+        );
+        assert!(!stale.exists());
+
+        // 存在损坏的 2026智能家居.xlsx 时报错失败并保留旧台账。
+        std::fs::write(&stale, b"keep on error").unwrap();
+        std::fs::write(input.join("2026智能家居.xlsx"), b"not an xlsx").unwrap();
+        assert!(!run_all(
+            &input,
+            &root.join("国补明细"),
+            false,
+            false,
+            &AnomalyColors::default(),
+            None,
+        ));
+        assert_eq!(std::fs::read(&stale).unwrap(), b"keep on error");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

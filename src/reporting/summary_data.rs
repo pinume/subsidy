@@ -158,9 +158,9 @@ impl SummaryMetrics {
         })
     }
 
-    /// 表二“结构与比率分析”的行名与（金额，比率），依次为家电电脑、数码、合计：
+    /// 表二“结构与比率分析”的行名与比率，依次为家电电脑、数码、合计：
     /// （总体，未回款具体情况）。
-    pub(crate) fn amount_ratios(&self) -> SummaryRows<[(Decimal, f64); 3], 4> {
+    pub(crate) fn ratios(&self) -> SummaryRows<[f64; 3], 4> {
         let combined = MetricRow::new(
             self.paid.app_amt + self.pass.app_amt,
             0,
@@ -170,9 +170,9 @@ impl SummaryMetrics {
         let total = self.occur.tot_amt();
         let ratio = |row: &MetricRow, denominator: &MetricRow| {
             [
-                (row.app_amt, div_pct(row.app_amt, denominator.app_amt)),
-                (row.dig_amt, div_pct(row.dig_amt, denominator.dig_amt)),
-                (row.tot_amt(), div_pct(row.tot_amt(), denominator.tot_amt())),
+                div_pct(row.app_amt, denominator.app_amt),
+                div_pct(row.dig_amt, denominator.dig_amt),
+                div_pct(row.tot_amt(), denominator.tot_amt()),
             ]
         };
         let overall = [
@@ -180,9 +180,9 @@ impl SummaryMetrics {
             (
                 "国补发生额及占比",
                 [
-                    (self.occur.app_amt, div_pct(self.occur.app_amt, total)),
-                    (self.occur.dig_amt, div_pct(self.occur.dig_amt, total)),
-                    (total, div_pct(total, total)),
+                    div_pct(self.occur.app_amt, total),
+                    div_pct(self.occur.dig_amt, total),
+                    div_pct(total, total),
                 ],
             ),
             ("国补回款额及回款率", ratio(&self.paid, &self.occur)),
@@ -1069,13 +1069,31 @@ fn build_invoice_name_index(invoices: &SheetData) -> Result<UniqueIndex<String>,
 
 #[derive(Default)]
 pub(crate) struct AnomalyColors {
-    pub app_pink: HashSet<u32>,
-    pub dig_pink: HashSet<u32>,
-    pub invoice_yellow: HashSet<u32>,
-    pub invoice_pink: HashSet<u32>,
+    app_pink: HashSet<u32>,
+    dig_pink: HashSet<u32>,
+    smart_home_pink: HashSet<u32>,
+    invoice_yellow: HashSet<u32>,
+    invoice_pink: HashSet<u32>,
 }
 
 impl AnomalyColors {
+    #[cfg(test)]
+    pub(crate) fn from_rows(
+        app_pink: impl IntoIterator<Item = u32>,
+        dig_pink: impl IntoIterator<Item = u32>,
+        smart_home_pink: impl IntoIterator<Item = u32>,
+        invoice_yellow: impl IntoIterator<Item = u32>,
+        invoice_pink: impl IntoIterator<Item = u32>,
+    ) -> Self {
+        Self {
+            app_pink: app_pink.into_iter().collect(),
+            dig_pink: dig_pink.into_iter().collect(),
+            smart_home_pink: smart_home_pink.into_iter().collect(),
+            invoice_yellow: invoice_yellow.into_iter().collect(),
+            invoice_pink: invoice_pink.into_iter().collect(),
+        }
+    }
+
     /// 记录已清洗表的异常底色行号（Excel 1 基，第 1 行为表头）。
     pub(crate) fn record_table(
         &mut self,
@@ -1092,6 +1110,9 @@ impl AnomalyColors {
                 }
                 (Category::RefundDigital, Some(Fill::Pink)) => {
                     self.dig_pink.insert(excel_row);
+                }
+                (Category::RefundSmartHome, Some(Fill::Pink)) => {
+                    self.smart_home_pink.insert(excel_row);
                 }
                 (Category::Invoice, Some(Fill::Yellow)) => {
                     self.invoice_yellow.insert(excel_row);
@@ -1197,7 +1218,7 @@ impl DetailSection {
                 (row, vec![Data::String(name)])
             })
             .collect();
-        rows.sort_by_key(|(_, extras)| {
+        rows.sort_by_cached_key(|(_, extras)| {
             let name = cell_to_string(&extras[0]);
             (name.is_empty(), name)
         });
@@ -1261,7 +1282,7 @@ impl DetailSection {
     fn refund(
         refund: &SheetData,
         pink: &HashSet<u32>,
-        store: &str,
+        stores: &[&str],
         file_label: &str,
     ) -> Result<Self, String> {
         let merchant_idx = refund.header.require("核销商编", "回款明细")?;
@@ -1274,8 +1295,8 @@ impl DetailSection {
             .enumerate()
             .skip(1)
             .filter(|(index, row)| {
-                cell_to_string(&row[merchant_idx]) == store
-                    && pink.contains(&refund.excel_row_num(*index))
+                let merchant = cell_to_string(&row[merchant_idx]);
+                stores.contains(&merchant.as_str()) && pink.contains(&refund.excel_row_num(*index))
             })
             .map(|(_, row)| row)
             .collect();
@@ -1283,7 +1304,7 @@ impl DetailSection {
             *counts.entry(cell_to_string(&row[ref_idx])).or_insert(0) += 1;
             counts
         });
-        rows.sort_by_key(|row| {
+        rows.sort_by_cached_key(|row| {
             let reference = cell_to_string(&row[ref_idx]);
             (
                 reference.is_empty(),
@@ -1323,7 +1344,7 @@ impl DetailSection {
             })
             .map(|(_, row)| row)
             .collect();
-        rows.sort_by_key(|row| {
+        rows.sort_by_cached_key(|row| {
             let doc_no = cell_to_string(&row[doc_no_idx]);
             (doc_no.is_empty(), doc_no)
         });
@@ -1366,7 +1387,7 @@ impl DetailSection {
 /// 汇总报表第3–5张表的明细区块。
 pub(crate) struct AnomalyDatasets {
     failed: [DetailSection; 2],
-    refunds: [DetailSection; 2],
+    refunds: Vec<(&'static str, DetailSection)>,
     invoices: DetailSection,
     warning: Option<String>,
 }
@@ -1388,20 +1409,40 @@ impl AnomalyDatasets {
         let app_failed =
             DetailSection::appliance_failed_rows(&inputs.app_upload, &uploads.app, &invoice_names)?;
         let dig_failed = DetailSection::digital_failed_rows(&inputs.dig_upload, &uploads.dig)?;
-        let refunds = [
-            DetailSection::refund(
-                &inputs.app_refund,
-                &colors.app_pink,
-                &inputs.app_store_code,
-                "回款明细家电电脑.xlsx",
-            )?,
-            DetailSection::refund(
-                &inputs.dig_refund,
-                &colors.dig_pink,
-                &inputs.dig_store_code,
-                "回款明细数码.xlsx",
-            )?,
+        let mut refunds = vec![
+            (
+                "家电电脑异常回款明细",
+                DetailSection::refund(
+                    &inputs.app_refund,
+                    &colors.app_pink,
+                    &[inputs.app_store_code.as_str()],
+                    "回款明细家电电脑.xlsx",
+                )?,
+            ),
+            (
+                "数码异常回款明细",
+                DetailSection::refund(
+                    &inputs.dig_refund,
+                    &colors.dig_pink,
+                    &[inputs.dig_store_code.as_str()],
+                    "回款明细数码.xlsx",
+                )?,
+            ),
         ];
+        if let Some(smart_home) = &inputs.smart_home_refund {
+            refunds.push((
+                "智能家居异常回款明细",
+                DetailSection::refund(
+                    smart_home,
+                    &colors.smart_home_pink,
+                    &[
+                        inputs.app_store_code.as_str(),
+                        inputs.dig_store_code.as_str(),
+                    ],
+                    "回款明细智能家居.xlsx",
+                )?,
+            ));
+        }
         let invoice_rows = DetailSection::invoice_rows(&inputs.invoices, colors)?;
         Ok(Self {
             failed: [
@@ -1429,8 +1470,8 @@ impl AnomalyDatasets {
         &self.failed
     }
 
-    /// 异常回款：家电电脑、数码。
-    pub fn refunds(&self) -> &[DetailSection; 2] {
+    /// 异常回款：家电电脑、数码，存在智能家居回款时追加智能家居区块。
+    pub fn refunds(&self) -> &[(&'static str, DetailSection)] {
         &self.refunds
     }
 
@@ -2115,9 +2156,9 @@ mod tests {
         };
         assert_eq!(metrics.duplicate_warning(), None);
         assert_eq!(div_pct(Decimal::ONE, Decimal::ZERO), 0.0);
-        let (overall, unpaid_detail) = metrics.amount_ratios();
+        let (overall, unpaid_detail) = metrics.ratios();
         for (_, values) in overall.into_iter().chain(unpaid_detail) {
-            assert_eq!(values, [(Decimal::ZERO, 0.0); 3]);
+            assert_eq!(values, [0.0; 3]);
         }
     }
 
@@ -2196,15 +2237,11 @@ mod tests {
             ]),
             app_refund: refund,
             dig_refund: sheet(&[&["核销商编", "交易参考号"]]),
+            smart_home_refund: None,
             app_store_code: "S1".into(),
             dig_store_code: "S1".into(),
         };
-        let colors = AnomalyColors {
-            app_pink: HashSet::from([2, 3, 4, 5]),
-            dig_pink: HashSet::new(),
-            invoice_yellow: HashSet::from([2, 3, 4, 5]),
-            invoice_pink: HashSet::from([5]), // Row 5 is pink -> excluded from yellow
-        };
+        let colors = AnomalyColors::from_rows([2, 3, 4, 5], [], [], [2, 3, 4, 5], [5]);
         let datasets = AnomalyDatasets::extract(&inputs, &colors).unwrap();
         assert_eq!(datasets.warning(), None);
         let column = |section: &DetailSection, col: usize| -> Vec<String> {
@@ -2234,7 +2271,9 @@ mod tests {
         assert_eq!(column(invoices, 7), ["DOC1", "DOC2", ""]);
 
         // 4. Refund grouped: duplicates first (R_DUP, R_DUP), singletons second (R_SINGLE), empty last
-        let [app_refund, dig_refund] = datasets.refunds();
+        let [(_, app_refund), (_, dig_refund)] = datasets.refunds() else {
+            panic!("expected 2 refund sections without smart home");
+        };
         assert!(!app_refund.is_highlighted(0));
         assert!(!app_refund.is_highlighted(1));
         assert!(app_refund.is_highlighted(2));
@@ -2516,5 +2555,52 @@ mod tests {
                 yuan(2, 1),
             ]
         );
+    }
+
+    #[test]
+    fn anomaly_datasets_adds_smart_home_refund_section_filtering_both_store_codes() {
+        let sheet = |rows: &[&[&str]]| {
+            SheetData::new(
+                rows.iter()
+                    .map(|row| row.iter().map(|v| Data::String((*v).into())).collect())
+                    .collect(),
+            )
+        };
+        let inputs = CommonInputs {
+            sales: sheet(&[&["财务大类", "品牌", "补贴额", "数量", "备注"]]),
+            app_upload: sheet(&[&["状态", "发票号码", "实时清分UUID", "更新时间"]]),
+            dig_upload: sheet(&[&["状态", "IMEI1", "IMEI2", "实时清分UUID", "更新时间"]]),
+            invoices: sheet(&[&[
+                "开票时间",
+                "开票类型",
+                "数电发票号码",
+                "购方名称",
+                "主要商品名称",
+                "备注信息",
+                "开票状态",
+                "匹配单据号",
+            ]]),
+            app_refund: sheet(&[&["核销商编", "交易参考号"]]),
+            dig_refund: sheet(&[&["核销商编", "交易参考号"]]),
+            smart_home_refund: Some(sheet(&[
+                &["核销商编", "交易参考号"],
+                &["APP_STORE", "SH_REF_A"],
+                &["DIG_STORE", "SH_REF_D"],
+                &["OTHER", "SH_REF_X"],
+            ])),
+            app_store_code: "APP_STORE".into(),
+            dig_store_code: "DIG_STORE".into(),
+        };
+        let colors = AnomalyColors::from_rows([], [], [2, 3, 4], [], []);
+        let datasets = AnomalyDatasets::extract(&inputs, &colors).unwrap();
+        assert_eq!(datasets.refunds().len(), 3);
+        let (title, section) = &datasets.refunds()[2];
+        assert_eq!(*title, "智能家居异常回款明细");
+        let refs: Vec<_> = section
+            .rows()
+            .iter()
+            .map(|r| cell_to_string(&r[1]))
+            .collect();
+        assert_eq!(refs, ["SH_REF_A", "SH_REF_D"]);
     }
 }

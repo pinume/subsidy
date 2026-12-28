@@ -34,22 +34,13 @@ pub(crate) struct StylePool {
     pub(crate) col_header_center: Format,
     pub(crate) tip_row: Format,
 
-    pub(crate) text_left: Format,
-    pub(crate) text_center: Format,
-    pub(crate) text_right: Format,
-
     pub(crate) int_count: Format,
-    pub(crate) money: Format,
-    pub(crate) percent: Format,
 
     pub(crate) subtotal_text_center: Format,
     pub(crate) subtotal_text_right: Format,
     pub(crate) subtotal_int_count: Format,
     pub(crate) subtotal_money: Format,
     pub(crate) subtotal_percent: Format,
-
-    pub(crate) date: Format,
-    pub(crate) datetime: Format,
 
     pub(crate) normal_cells: CellFormats,
     pub(crate) highlight_cells: CellFormats,
@@ -153,13 +144,13 @@ impl Default for StylePool {
             .set_align(FormatAlign::Center);
 
         let normal_cells = CellFormats {
-            text_left: text_left.clone(),
-            text_center: text_center.clone(),
-            text_right: text_right.clone(),
-            money: money.clone(),
-            percent: percent.clone(),
-            date: date.clone(),
-            datetime: datetime.clone(),
+            text_left,
+            text_center,
+            text_right,
+            money,
+            percent,
+            date,
+            datetime,
         };
         let highlight_cells = normal_cells.with_background(Color::RGB(0xFFF2CC));
 
@@ -170,19 +161,12 @@ impl Default for StylePool {
             col_header,
             col_header_center,
             tip_row,
-            text_left,
-            text_center,
-            text_right,
             int_count,
-            money,
-            percent,
             subtotal_text_center,
             subtotal_text_right,
             subtotal_int_count,
             subtotal_money,
             subtotal_percent,
-            date,
-            datetime,
             normal_cells,
             highlight_cells,
         }

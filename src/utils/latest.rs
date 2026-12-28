@@ -1,4 +1,6 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::hash::Hash;
 
 /// 清洗保留重复导出（如审核失败后重新提交）：同一非空键只保留时间最新的项，最新时间相同的项都保留，
@@ -13,19 +15,45 @@ where
     K: Eq + Hash,
     Tm: Ord,
 {
-    let mut latest: HashMap<K, Option<Tm>> = HashMap::new();
-    for item in items {
-        if let Some(k) = key(item) {
-            let current = latest.entry(k).or_insert(None);
-            let candidate = time(item);
-            if candidate > *current {
-                *current = candidate;
+    let mut keep = vec![false; items.len()];
+    // 记录每个键当前的最新时间、首个胜出下标，以及并列时的额外下标（无并列不分配 Vec）。
+    let mut latest: HashMap<K, (Option<Tm>, usize, Vec<usize>)> = HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(k) = key(item) else {
+            keep[index] = true;
+            continue;
+        };
+        let candidate = time(item);
+        match latest.entry(k) {
+            Entry::Vacant(entry) => {
+                keep[index] = true;
+                entry.insert((candidate, index, Vec::new()));
+            }
+            Entry::Occupied(mut entry) => {
+                let (current, first, extra) = entry.get_mut();
+                match candidate.cmp(current) {
+                    Ordering::Greater => {
+                        keep[*first] = false;
+                        for old in extra.drain(..) {
+                            keep[old] = false;
+                        }
+                        *current = candidate;
+                        *first = index;
+                        keep[index] = true;
+                    }
+                    Ordering::Equal => {
+                        extra.push(index);
+                        keep[index] = true;
+                    }
+                    Ordering::Less => {}
+                }
             }
         }
     }
     items
         .iter()
-        .filter(|item| key(item).is_none_or(|k| latest[&k] == time(item)))
+        .zip(keep)
+        .filter_map(|(item, kept)| kept.then_some(item))
         .collect()
 }
 

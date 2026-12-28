@@ -1,5 +1,5 @@
 use super::data::{SheetData, UploadSheet};
-use super::reader::cell_to_string;
+use super::reader::{cell_to_raw_string, cell_to_string};
 use super::unique_index::UniqueIndex;
 use crate::jobs::invoice::BlueInvoiceCandidates;
 
@@ -135,9 +135,9 @@ impl TransactionReconciler {
                         invoice_type,
                         invoice_status,
                         product: ProductEntry {
-                            category: cell_to_string(&row[inv_category_idx]),
-                            brand: cell_to_string(&row[inv_brand_idx]),
-                            model: cell_to_string(&row[inv_product_name_idx]),
+                            category: cell_to_raw_string(&row[inv_category_idx]),
+                            brand: cell_to_raw_string(&row[inv_brand_idx]),
+                            model: cell_to_raw_string(&row[inv_product_name_idx]),
                         },
                     },
                 );
@@ -154,21 +154,21 @@ impl TransactionReconciler {
         let mut sales_map = UniqueIndex::default();
         let mut sales_documents = UniqueIndex::default();
         for row in &sales[1..] {
-            let reference_no = row[sales_reference_idx].to_string();
+            let reference_no = cell_to_raw_string(&row[sales_reference_idx]);
             if reference_no.is_empty() {
                 continue;
             }
             let document = row
                 .get(sales_doc_idx)
-                .map(ToString::to_string)
+                .map(cell_to_raw_string)
                 .unwrap_or_default();
             if !document.is_empty() {
                 sales_documents.insert(reference_no.clone(), document);
             }
             let product = ProductEntry {
-                category: row[sales_category_idx].to_string(),
-                brand: row[sales_brand_idx].to_string(),
-                model: row[sales_name_idx].to_string(),
+                category: cell_to_raw_string(&row[sales_category_idx]),
+                brand: cell_to_raw_string(&row[sales_brand_idx]),
+                model: cell_to_raw_string(&row[sales_name_idx]),
             };
             sales_map.insert(reference_no, product);
         }

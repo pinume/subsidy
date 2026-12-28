@@ -1,5 +1,5 @@
 use calamine::{Data, DataType};
-use chrono::NaiveDateTime;
+use chrono::{Datelike, NaiveDateTime};
 use rust_xlsxwriter::{Format, Workbook, Worksheet, XlsxError};
 
 use super::data::{CellKind, ReportColumn};
@@ -56,21 +56,26 @@ impl DateParseWarnings {
         }
         let count = std::mem::take(&mut self.count);
         let samples = std::mem::take(&mut self.samples);
+        let prefix = if count > 5 { "前5个：" } else { "" };
         Some(format!(
-            "工作表「{sheet_name}」有 {count} 个日期值无法解析，已保留原文本（{}）",
+            "工作表「{sheet_name}」有 {count} 个日期值无法解析，已保留原文本（{prefix}{}）",
             samples.join("、")
         ))
     }
 }
 
 /// 严格解析报表单元格中的日期/时间：仅接受原生 Excel 日期（`DateTime`/`DateTimeIso`）
-/// 或 `utils::dates::parse_date_text` 支持的标准文本格式；拒绝普通数值及含冒号/连字符的杂项文本。
+/// 或 `utils::dates::parse_date_text` 支持的标准文本格式；拒绝普通数值、含冒号/连字符的杂项文本
+/// 及超出 Excel 1900 日期系统范围（1900–9999）的值。
 pub(crate) fn parse_cell_datetime(cell: &Data) -> Option<NaiveDateTime> {
-    match cell {
-        Data::DateTime(_) | Data::DateTimeIso(_) => cell.as_datetime(),
+    let dt = match cell {
+        Data::DateTime(_) | Data::DateTimeIso(_) => cell
+            .as_datetime()
+            .or_else(|| cell.as_date().and_then(|d| d.and_hms_opt(0, 0, 0))),
         Data::String(text) => crate::utils::dates::parse_date_text(text),
         _ => None,
-    }
+    }?;
+    (1900..=9999).contains(&dt.year()).then_some(dt)
 }
 
 fn write_date_cell(
@@ -79,6 +84,7 @@ fn write_date_cell(
     col: u16,
     cell: &Data,
     format: &Format,
+    date_only: bool,
     warnings: &mut DateParseWarnings,
 ) -> Result<(), ReportError> {
     if is_blank_cell(cell) {
@@ -87,7 +93,11 @@ fn write_date_cell(
     }
 
     if let Some(datetime) = parse_cell_datetime(cell) {
-        ws.write_datetime_with_format(row, col, datetime, format)?;
+        if date_only {
+            ws.write_datetime_with_format(row, col, datetime.date(), format)?;
+        } else {
+            ws.write_datetime_with_format(row, col, datetime, format)?;
+        }
         return Ok(());
     }
 
@@ -100,11 +110,6 @@ fn write_date_cell(
 /// 判断单元格为空或仅包含空白字符。
 pub(crate) fn is_blank_cell(cell: &Data) -> bool {
     matches!(cell, Data::Empty) || matches!(cell, Data::String(text) if text.trim().is_empty())
-}
-
-/// 与 `write_date_cell` 相同的日期有效性判断：原生日期或严格解析器可识别的文本。
-pub(crate) fn is_date_cell(cell: &Data) -> bool {
-    parse_cell_datetime(cell).is_some()
 }
 
 fn write_decimal_cell(
@@ -134,8 +139,10 @@ impl CellKind {
         warnings: &mut DateParseWarnings,
     ) -> Result<(), ReportError> {
         match self {
-            Self::Date => write_date_cell(ws, row, col, cell, &formats.date, warnings),
-            Self::DateTime => write_date_cell(ws, row, col, cell, &formats.datetime, warnings),
+            Self::Date => write_date_cell(ws, row, col, cell, &formats.date, true, warnings),
+            Self::DateTime => {
+                write_date_cell(ws, row, col, cell, &formats.datetime, false, warnings)
+            }
             Self::Money => {
                 write_decimal_cell(ws, row, col, cell, &formats.money, &formats.text_right)
             }
@@ -382,13 +389,13 @@ mod tests {
             Data::Float(202610.0),
             Data::Empty,
         ];
-        assert!(is_date_cell(&cases[0]));
-        assert!(is_date_cell(&cases[1]));
-        assert!(is_date_cell(&cases[2]));
-        assert!(!is_date_cell(&cases[3]));
-        assert!(!is_date_cell(&cases[4]));
-        assert!(!is_date_cell(&cases[5]));
-        assert!(!is_date_cell(&cases[6]));
+        assert!(parse_cell_datetime(&cases[0]).is_some());
+        assert!(parse_cell_datetime(&cases[1]).is_some());
+        assert!(parse_cell_datetime(&cases[2]).is_some());
+        assert!(parse_cell_datetime(&cases[3]).is_none());
+        assert!(parse_cell_datetime(&cases[4]).is_none());
+        assert!(parse_cell_datetime(&cases[5]).is_none());
+        assert!(parse_cell_datetime(&cases[6]).is_none());
         for cell in &cases {
             builder.write_row(std::slice::from_ref(cell), &col).unwrap();
         }
@@ -461,5 +468,47 @@ mod tests {
 
         builder.write_blank_row(8.0).unwrap();
         assert_eq!(builder.cur_row, 7);
+    }
+
+    #[test]
+    fn date_kind_strips_time_accepts_date_only_iso_rejects_short_years_and_prefixes_over_five_warnings()
+     {
+        assert_eq!(
+            parse_cell_datetime(&Data::DateTimeIso("2026-05-01".into())),
+            chrono::NaiveDate::from_ymd_opt(2026, 5, 1).and_then(|d| d.and_hms_opt(0, 0, 0))
+        );
+        for bad in ["26-03-30", "-2026-03-30", "1899-12-30"] {
+            assert_eq!(
+                parse_cell_datetime(&Data::String(bad.into())),
+                None,
+                "{bad}"
+            );
+        }
+
+        let path = crate::test_support::unique_temp_path("date-kind-strip").with_extension("xlsx");
+        let styles = StylePool::default();
+        let mut wb = Workbook::new();
+        let mut builder = ReportSheetBuilder::new(&mut wb, "日期截断", &styles).unwrap();
+        let col = [ReportColumn::new(Some(0), "交易日期")];
+        builder
+            .write_row(&[Data::String("2026-05-01 10:30:00".into())], &col)
+            .unwrap();
+        for idx in 1..=6 {
+            builder
+                .write_row(&[Data::String(format!("坏日期{idx}"))], &col)
+                .unwrap();
+        }
+        let warning = builder.take_date_warning().unwrap();
+        assert!(warning.contains("有 6 个日期值无法解析"), "{warning}");
+        assert!(warning.contains("前5个："), "{warning}");
+        assert!(!warning.contains("坏日期6"), "{warning}");
+
+        wb.save(&path).unwrap();
+        let rows = super::super::reader::read_sheet_rows(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        match &rows[0][0] {
+            Data::DateTime(dt) => assert_eq!(dt.as_f64().fract(), 0.0),
+            other => panic!("expected Excel DateTime cell, got {other:?}"),
+        }
     }
 }

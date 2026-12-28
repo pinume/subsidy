@@ -32,6 +32,9 @@ fn real_dataset_invariants() {
             originals.push((path, bytes));
         }
     }
+    let has_smart_home = has_same_year_smart_home(&input);
+    let expected_cleaned = if has_smart_home { 9 } else { 8 };
+    let expected_reports = if has_smart_home { 5 } else { 4 };
     let result = run_cli(&root);
     let log = String::from_utf8_lossy(&result.stdout);
     assert!(
@@ -39,8 +42,8 @@ fn real_dataset_invariants() {
         "{log}\n{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert_eq!(log.matches("处理成功").count(), 8);
-    assert_eq!(log.matches("报表成功").count(), 4);
+    assert_eq!(log.matches("处理成功").count(), expected_cleaned);
+    assert_eq!(log.matches("报表成功").count(), expected_reports);
     assert!(!log.contains("请输入选项"));
 
     let cleaned = root.join("国补明细");
@@ -55,10 +58,16 @@ fn real_dataset_invariants() {
         height(name);
     }
     let unionpay_rows = height("银联交易明细门店.xlsx");
-    let refund_rows = height("回款明细家电电脑.xlsx") + height("回款明细数码.xlsx");
+    let mut refund_rows = height("回款明细家电电脑.xlsx") + height("回款明细数码.xlsx");
+    if has_smart_home {
+        refund_rows += height("回款明细智能家居.xlsx");
+    }
     let upload_rows = height("已上传数码.xlsx") + height("已上传家电电脑.xlsx");
     let coupon_rows = height("销售用券情况统计.xlsx");
-    assert_eq!(std::fs::read_dir(&cleaned).unwrap().count(), 9);
+    assert_eq!(
+        std::fs::read_dir(&cleaned).unwrap().count(),
+        expected_cleaned + 1
+    );
     // 四类匹配互斥，合计等于销售用券明细数。
     let total: usize = log
         .split("；合计 ")
@@ -82,10 +91,13 @@ fn real_dataset_invariants() {
     }
 
     let out_dir = root.join("国补报表");
-    assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 4);
+    assert_eq!(
+        std::fs::read_dir(&out_dir).unwrap().count(),
+        expected_reports
+    );
     let wb1_path = out_dir.join("国补上传情况汇总.xlsx");
     let wb2_path = out_dir.join("26年国补门店财务统筹表.xlsx");
-    assert_ledgers(&input, &out_dir);
+    assert_ledgers(&input, &out_dir, has_smart_home);
 
     // 保存首次成功生成的报表副本，用于校验后续失败隔离时旧文件未被覆盖。
     let standalone = root.join("standalone");
@@ -239,7 +251,8 @@ fn real_dataset_invariants() {
         assert!((num(&last[2 + idx]) - expected).abs() < 0.001);
     }
 
-    // 国补收尾工作表与品类品牌汇总共享行序及昨日/累计上传（Y–AB 对 G–H / K–L）。
+    // 国补收尾工作表包含品类品牌汇总的全部（大类, 品牌）行，并共享昨日/累计上传（Y–AB 对 G–H / K–L）；
+    // 收尾表按 §4.7.1 额外保留仅含退货记录的组合，故以品类品牌汇总为子集按键对齐校验。
     let r_close = wb1.worksheet_range("国补收尾工作表").unwrap();
     assert_eq!(r_close.width(), 28);
     assert_eq!(
@@ -251,11 +264,40 @@ fn real_dataset_invariants() {
         Some(&Data::String("本月上传情况".into()))
     );
     let close_rows: Vec<_> = r_close.rows().skip(6).collect();
-    assert_eq!(close_rows.len(), data_rows.len());
-    for (cat_row, close_row) in data_rows.iter().zip(close_rows.iter()) {
-        assert_eq!(&close_row[..2], &cat_row[..2]);
+    assert!(close_rows.len() >= data_rows.len());
+    fn index_rows<'a>(rows: &[&'a [Data]]) -> HashMap<(String, String), &'a [Data]> {
+        let mut current_cat = String::new();
+        let mut indexed = HashMap::new();
+        for &row in rows {
+            let cat = text(&row[0]);
+            let brand = text(&row[1]);
+            if !cat.is_empty() {
+                current_cat = cat;
+            } else if brand.is_empty() {
+                current_cat.clear();
+            }
+            let key = if current_cat == "数码" || current_cat == "总计" {
+                (current_cat.clone(), String::new())
+            } else {
+                (current_cat.clone(), brand)
+            };
+            assert!(
+                indexed.insert(key.clone(), row).is_none(),
+                "重复行：{key:?}"
+            );
+        }
+        indexed
+    }
+    let close_by_key = index_rows(&close_rows);
+    for (key, cat_row) in index_rows(&data_rows) {
+        let close_row = close_by_key
+            .get(&key)
+            .unwrap_or_else(|| panic!("国补收尾工作表缺少品类品牌行：{key:?}"));
         for (cat_col, close_col) in [(6, 24), (7, 25), (10, 26), (11, 27)] {
-            assert_eq!(close_row[close_col], cat_row[cat_col]);
+            assert_eq!(
+                close_row[close_col], cat_row[cat_col],
+                "上传列不一致：{key:?}"
+            );
         }
     }
 
@@ -380,7 +422,10 @@ fn real_dataset_invariants() {
     let result = run_cli(&root);
     let log = String::from_utf8_lossy(&result.stdout);
     assert!(!result.status.success());
-    assert!(log.contains("成功 7，失败 1"), "{log}");
+    assert!(
+        log.contains(&format!("成功 {}，失败 1", expected_cleaned - 1)),
+        "{log}"
+    );
     assert!(
         log.contains("[国补上传情况汇总] 清洗未全部成功，保留已有报表。"),
         "{log}"
@@ -399,8 +444,14 @@ fn real_dataset_invariants() {
     let invoice_before = std::fs::read(&invoice).unwrap();
     let coupons = cleaned.join("销售用券情况统计.xlsx");
     let coupons_before = std::fs::read(&coupons).unwrap();
-    let ledgers = ["家电台账.xlsx", "数码台账.xlsx"].map(|name| out_dir.join(name));
-    let ledgers_before = ledgers.each_ref().map(|path| std::fs::read(path).unwrap());
+    let mut ledgers = vec![out_dir.join("家电台账.xlsx"), out_dir.join("数码台账.xlsx")];
+    if has_smart_home {
+        ledgers.push(out_dir.join("智能家居台账.xlsx"));
+    }
+    let ledgers_before: Vec<_> = ledgers
+        .iter()
+        .map(|path| std::fs::read(path).unwrap())
+        .collect();
     for path in files_matching(&input, |stem| stem.starts_with("发票_")) {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         std::fs::rename(&path, path.with_file_name(format!("{name}.bak"))).unwrap();
@@ -417,9 +468,12 @@ fn real_dataset_invariants() {
         log.contains("[26年国补门店财务统筹表] 清洗未全部成功，保留已有报表。"),
         "{log}"
     );
-    // 两份台账都依赖原始发票：缺少发票时均失败并保留旧文件。
+    // 各份台账都依赖原始发票：缺少发票时均失败并保留旧文件。
     assert!(log.contains("[家电台账] 报表失败"), "{log}");
     assert!(log.contains("[数码台账] 报表失败"), "{log}");
+    if has_smart_home {
+        assert!(log.contains("[智能家居台账] 报表失败"), "{log}");
+    }
     assert_eq!(std::fs::read(&invoice).unwrap(), invoice_before);
     assert_eq!(std::fs::read(&coupons).unwrap(), coupons_before);
     assert_workbook_equal(&wb1_path, &standalone_summary);
@@ -432,28 +486,33 @@ fn real_dataset_invariants() {
 }
 
 /// 台账验收（报表规则§6）：预期值只用 calamine 从原始工作簿独立计算，不复用生产读取与补值。
-fn assert_ledgers(input: &Path, out_dir: &Path) {
+fn assert_ledgers(input: &Path, out_dir: &Path, has_smart_home: bool) {
     let invoices = source_invoices(input);
     let mut references = None;
-    for spec in &LEDGERS {
+    let mut specs: Vec<&LedgerSpec> = LEDGERS.iter().collect();
+    if has_smart_home {
+        specs.extend(SMART_HOME_LEDGERS.iter());
+    }
+    for spec in specs {
         let sources = ledger_source_rows(spec, input);
-        let mut book = open_workbook_auto(out_dir.join(format!("{}.xlsx", spec.name))).unwrap();
-        let output = book.worksheet_range(spec.name).unwrap();
+        let mut book =
+            open_workbook_auto(out_dir.join(format!("{}.xlsx", spec.file_stem))).unwrap();
+        let output = book.worksheet_range(spec.sheet).unwrap();
         // 第1行标题，第2行表头，第3行起为数据。
         let rows: Vec<_> = output.rows().collect();
         let header: Vec<_> = rows[1].iter().map(text).collect();
         let rows = &rows[2..];
-        assert_eq!(rows.len(), sources.len(), "{} 数据行数", spec.name);
+        assert_eq!(rows.len(), sources.len(), "{} 数据行数", spec.sheet);
 
         for (index, (source, row)) in sources.iter().zip(rows).enumerate() {
             let actual = |field: &str| {
                 let col = header.iter().position(|name| name == field);
-                &row[col.unwrap_or_else(|| panic!("{} 缺少输出列 {field}", spec.name))]
+                &row[col.unwrap_or_else(|| panic!("{} 缺少输出列 {field}", spec.sheet))]
             };
             let at = |field: &str| {
                 format!(
                     "{} 源表“{}”第{}行 → 输出第{}行 字段 {field}",
-                    spec.name,
+                    spec.sheet,
                     source.sheet,
                     source.row,
                     index + 3
@@ -553,7 +612,8 @@ fn assert_ledgers(input: &Path, out_dir: &Path) {
 }
 
 struct LedgerSpec {
-    name: &'static str,
+    file_stem: &'static str,
+    sheet: &'static str,
     file_suffix: &'static str,
     short_file_suffix: &'static str,
     merchant: &'static str,
@@ -563,13 +623,14 @@ struct LedgerSpec {
     text_columns: &'static [&'static str],
     /// 不做源值比较的金额列：可解析金额不得写成文本。
     other_amount_columns: &'static [&'static str],
-    /// 本测试核对到的字段及其同义源表头（§6.2.1、§6.3.1）；首项为商户字段。
+    /// 本测试核对到的字段及其同义源表头（§6.2.1、§6.3.1、§6.4）；首项为商户字段。
     fields: &'static [(&'static str, &'static [&'static str])],
 }
 
 const LEDGERS: [LedgerSpec; 2] = [
     LedgerSpec {
-        name: "家电台账",
+        file_stem: "家电台账",
+        sheet: "家电台账",
         file_suffix: "年家电类以旧换新补贴明细已经回款下发",
         short_file_suffix: "年以旧换新补贴明细",
         merchant: "89813015722APT1",
@@ -593,7 +654,8 @@ const LEDGERS: [LedgerSpec; 2] = [
         ],
     },
     LedgerSpec {
-        name: "数码台账",
+        file_stem: "数码台账",
+        sheet: "数码台账",
         file_suffix: "年数码补贴明细已经回款下发",
         short_file_suffix: "年数码补贴明细",
         merchant: "89813014812B06R",
@@ -618,6 +680,98 @@ const LEDGERS: [LedgerSpec; 2] = [
         ],
     },
 ];
+
+const SMART_HOME_LEDGERS: [LedgerSpec; 2] = [
+    LedgerSpec {
+        file_stem: "智能家居台账",
+        sheet: "智能家居家电台账",
+        file_suffix: "智能家居",
+        short_file_suffix: "智能家居",
+        merchant: "89813015722APT1",
+        appliance: true,
+        invoice_field: "发票号",
+        text_columns: &["序号", "商户订单号", "交易订单号", "交易参考号", "发票号"],
+        other_amount_columns: &["其他支付", "销售金额", "实收销售金额"],
+        fields: &[
+            (
+                "核销商编",
+                &["核销商编", "商户编号", "商户号", "经销商编号"],
+            ),
+            ("拨付批次", &["拨付批次"]),
+            ("序号", &["序号"]),
+            ("商户订单号", &["商户订单号"]),
+            ("补贴金额", &["补贴金额", "补贴销售金额"]),
+            ("发票号", &["发票号码", "发票号"]),
+            ("发票头/购买方名称", &["发票头/购买方名称"]),
+            ("发票金额", &["发票金额"]),
+            ("交易参考号", &["参考号", "交易参考号"]),
+        ],
+    },
+    LedgerSpec {
+        file_stem: "智能家居台账",
+        sheet: "智能家居数码台账",
+        file_suffix: "智能家居",
+        short_file_suffix: "智能家居",
+        merchant: "89813014812B06R",
+        appliance: false,
+        invoice_field: "发票号码",
+        text_columns: &[
+            "序号",
+            "商户订单号",
+            "参考号",
+            "发票号码",
+            "门店名称/县域编码",
+        ],
+        other_amount_columns: &["销售金额"],
+        fields: &[
+            ("商户编号", &["商户编号", "经销商编号"]),
+            ("拨付批次", &["拨付批次"]),
+            ("序号", &["序号"]),
+            ("门店名称/县域编码", &["门店名称/县域编码"]),
+            ("商户订单号", &["商户订单号"]),
+            ("补贴金额", &["补贴金额", "补贴销售金额"]),
+            ("发票号码", &["发票号码"]),
+        ],
+    },
+];
+
+fn main_refund_year(input: &Path) -> Option<u32> {
+    files_matching(input, |_| true)
+        .iter()
+        .filter_map(|path| {
+            let name = path.file_stem()?.to_str()?;
+            for spec in &LEDGERS {
+                if let Some(year) = name
+                    .strip_suffix(spec.file_suffix)
+                    .or_else(|| name.strip_suffix(spec.short_file_suffix))
+                    && year.len() == 4
+                    && year.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return year.parse::<u32>().ok();
+                }
+            }
+            None
+        })
+        .max()
+}
+
+fn has_same_year_smart_home(input: &Path) -> bool {
+    let main_year = main_refund_year(input);
+    files_matching(input, |_| true).iter().any(|path| {
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        let Some(year) = name.strip_suffix("智能家居") else {
+            return false;
+        };
+        year.len() == 4
+            && year.bytes().all(|b| b.is_ascii_digit())
+            && year
+                .parse::<u32>()
+                .ok()
+                .is_some_and(|y| main_year.is_none_or(|expected| y == expected))
+    })
+}
 
 struct SourceRow {
     sheet: String,
@@ -699,7 +853,11 @@ fn files_matching(input: &Path, matches: impl Fn(&str) -> bool) -> Vec<PathBuf> 
 }
 
 /// 最新年份源文件中的本店记录：按工作表及行顺序读取，再按拨付批次首次出现的顺序稳定分组。
+/// 智能家居台账按 §11.1 限定与主回款最新年份一致。
 fn ledger_source_rows(spec: &LedgerSpec, input: &Path) -> Vec<SourceRow> {
+    let smart_home_year = (spec.file_suffix == "智能家居")
+        .then(|| main_refund_year(input))
+        .flatten();
     let path = files_matching(input, |_| true)
         .into_iter()
         .filter_map(|path| {
@@ -710,14 +868,15 @@ fn ledger_source_rows(spec: &LedgerSpec, input: &Path) -> Vec<SourceRow> {
             if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            Some((
-                (year.parse::<u32>().ok()?, name.ends_with(spec.file_suffix)),
-                path,
-            ))
+            let year = year.parse::<u32>().ok()?;
+            if smart_home_year.is_some_and(|expected| year != expected) {
+                return None;
+            }
+            Some(((year, name.ends_with(spec.file_suffix)), path))
         })
         .max_by_key(|(key, _)| *key)
         .map(|(_, path)| path)
-        .unwrap_or_else(|| panic!("{} 缺少补贴明细源文件", spec.name));
+        .unwrap_or_else(|| panic!("{} 缺少补贴明细源文件", spec.sheet));
     let mut book = open_workbook_auto(path).unwrap();
     let mut groups: Vec<(String, Vec<SourceRow>)> = Vec::new();
     for sheet in book.sheet_names() {
@@ -734,7 +893,7 @@ fn ledger_source_rows(spec: &LedgerSpec, input: &Path) -> Vec<SourceRow> {
         };
         let header_row = find_header(&["拨付批次"])
             .or_else(|| find_header(spec.fields[0].1))
-            .unwrap_or_else(|| panic!("{} / {sheet} 找不到表头", spec.name));
+            .unwrap_or_else(|| panic!("{} / {sheet} 找不到表头", spec.sheet));
         let header = header_names(&range, header_row);
         let columns: Vec<_> = spec
             .fields

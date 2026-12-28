@@ -265,28 +265,21 @@ fn initial_remark(sale_category: &str) -> String {
     }
 }
 
-/// 按非空字段值建立索引：字段值 → 记录下标列表。
-fn index_by(
-    records: &[ReceiptRecord],
-    key_fn: impl Fn(&ReceiptRecord) -> &str,
-) -> HashMap<String, Vec<usize>> {
-    let mut map: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, record) in records.iter().enumerate() {
-        let key = key_fn(record);
-        if !key.is_empty() {
-            map.entry(key.to_string()).or_default().push(index);
-        }
-    }
-    map
-}
-
 /// 仅由实际退单启动，沿原票号经过补差/换货单追溯到正常销售原单。
 fn compute_remarks(records: &mut [ReceiptRecord]) {
     for record in records.iter_mut() {
         record.remark = initial_remark(&record.sale_category);
     }
 
-    let by_match_doc_no = index_by(records, |r| &r.match_doc_no);
+    let mut by_match_doc_no: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, record) in records.iter().enumerate() {
+        if !record.match_doc_no.is_empty() {
+            by_match_doc_no
+                .entry(record.match_doc_no.as_str())
+                .or_default()
+                .push(index);
+        }
+    }
     let mut pending: Vec<usize> = records
         .iter()
         .enumerate()
@@ -294,22 +287,28 @@ fn compute_remarks(records: &mut [ReceiptRecord]) {
         .map(|(index, _)| index)
         .collect();
     let mut visited = vec![false; records.len()];
+    let mut mark_original = vec![false; records.len()];
     while let Some(index) = pending.pop() {
         if visited[index] {
             continue;
         }
         visited[index] = true;
-        let record = &mut records[index];
+        let record = &records[index];
         match record.sale_category.as_str() {
             "正常销售" => {
-                record.remark = "退货-原单".to_string();
+                mark_original[index] = true;
                 continue;
             }
             "退货" | "零售补差" | "同型号换货" => {}
             _ => continue,
         }
-        if let Some(indices) = by_match_doc_no.get(&record.original_ticket_no) {
+        if let Some(indices) = by_match_doc_no.get(record.original_ticket_no.as_str()) {
             pending.extend(indices);
+        }
+    }
+    for (record, marked) in records.iter_mut().zip(mark_original) {
+        if marked {
+            record.remark = "退货-原单".to_string();
         }
     }
 }

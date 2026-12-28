@@ -11,9 +11,9 @@ use crate::io::xlsx_reader::{RawCell, SheetGrid, for_each_sheet};
 use crate::model::{Column, ColumnType, DecimalScale, Fill, ProcessError, Row, Table, Value};
 
 use super::{
-    Category, Job, MERCHANT_APPLIANCE, MERCHANT_DIGITAL, MultiValueIndex, PipelineContext,
-    PriorityOutcome, amount_value, cell_amount, cell_text, data_error, pick_latest,
-    resolve_synonym_column, text_value,
+    ALLOWED_MERCHANTS, Category, Job, MERCHANT_APPLIANCE, MERCHANT_DIGITAL, MultiValueIndex,
+    PipelineContext, PriorityOutcome, amount_value, cell_amount, cell_text, data_error,
+    pick_latest, resolve_synonym_column, text_value,
 };
 
 pub(crate) const OUTPUT_FIELDS: [&str; 24] = [
@@ -89,9 +89,9 @@ struct RefundConfig {
     field_synonyms: [&'static [&'static str]; 24],
     /// 判定"批次明细表"的基础字段索引；缺失任一项即为待映射异常，终止处理。
     required_indices: &'static [usize],
-    /// 只保留`核销商编`精确等于该值的明细行，其余门店编码的记录在读取阶段即排除，
+    /// 只保留`核销商编`精确等于集合中任一商户号的明细行，其余门店编码的记录在读取阶段即排除，
     /// 不参与后续合并、去重或输出。
-    dealer_code: &'static str,
+    dealer_codes: &'static [&'static str],
 }
 
 const APPLIANCE_SYNONYMS: [&[&str]; 24] = [
@@ -133,7 +133,7 @@ const APPLIANCE_CONFIG: RefundConfig = RefundConfig {
     short_filename_suffix: "年以旧换新补贴明细",
     field_synonyms: APPLIANCE_SYNONYMS,
     required_indices: &APPLIANCE_REQUIRED,
-    dealer_code: MERCHANT_APPLIANCE,
+    dealer_codes: &[MERCHANT_APPLIANCE],
 };
 
 const DIGITAL_SYNONYMS: [&[&str]; 24] = [
@@ -173,13 +173,27 @@ const DIGITAL_CONFIG: RefundConfig = RefundConfig {
     short_filename_suffix: "年数码补贴明细",
     field_synonyms: DIGITAL_SYNONYMS,
     required_indices: &DIGITAL_REQUIRED,
-    dealer_code: MERCHANT_DIGITAL,
+    dealer_codes: &[MERCHANT_DIGITAL],
+};
+
+const SMART_HOME_SUFFIX: &str = "智能家居";
+
+const SMART_HOME_CONFIG: RefundConfig = RefundConfig {
+    category: Category::RefundSmartHome,
+    title: "智能家居回款明细",
+    output_stem: "回款明细智能家居",
+    filename_suffix: SMART_HOME_SUFFIX,
+    short_filename_suffix: SMART_HOME_SUFFIX,
+    field_synonyms: DIGITAL_SYNONYMS,
+    required_indices: &DIGITAL_REQUIRED,
+    dealer_codes: &ALLOWED_MERCHANTS,
 };
 
 pub struct RefundJob(&'static RefundConfig);
 
 pub const REFUND_APPLIANCE: RefundJob = RefundJob(&APPLIANCE_CONFIG);
 pub const REFUND_DIGITAL: RefundJob = RefundJob(&DIGITAL_CONFIG);
+pub const REFUND_SMART_HOME: RefundJob = RefundJob(&SMART_HOME_CONFIG);
 
 impl Job for RefundJob {
     fn category(&self) -> Category {
@@ -197,16 +211,40 @@ impl Job for RefundJob {
     fn run_in_context(
         &self,
         input_dir: &Path,
-        _: &mut PipelineContext,
+        ctx: &mut PipelineContext,
     ) -> Result<Table, ProcessError> {
-        run_refund(self.0, input_dir)
+        let path = source_file(self.0, input_dir)?;
+        let (table, sheets) = run_refund_on_file(self.0, &path)?;
+        ctx.store_refund_sheets(self.0.category, sheets);
+        Ok(table)
     }
+
     fn run_shared(
         &self,
         input_dir: &Path,
         ctx: &mut PipelineContext,
     ) -> Result<Rc<Table>, ProcessError> {
         ctx.cached_table(self.0.category, |ctx| self.run_in_context(input_dir, ctx))
+    }
+
+    fn run_optional_shared(
+        &self,
+        input_dir: &Path,
+        ctx: &mut PipelineContext,
+    ) -> Result<Option<Rc<Table>>, ProcessError> {
+        if self.0.category == Category::RefundSmartHome {
+            let Some(path) = smart_home_source_file(input_dir)? else {
+                return Ok(None);
+            };
+            ctx.cached_table(Category::RefundSmartHome, |ctx| {
+                let (table, sheets) = run_refund_on_file(self.0, &path)?;
+                ctx.store_refund_sheets(Category::RefundSmartHome, sheets);
+                Ok(table)
+            })
+            .map(Some)
+        } else {
+            self.run_shared(input_dir, ctx).map(Some)
+        }
     }
 }
 
@@ -266,12 +304,12 @@ fn cell_text_tolerant(cell: &RawCell) -> Result<String, String> {
 }
 
 fn read_row(
-    sheet: &BatchSheet,
-    row: u32,
+    sheet: &BatchSheet<'_>,
+    row: &BatchRow<'_>,
     columns: &[Option<u32>],
 ) -> Result<Vec<Value>, ProcessError> {
-    let (file, sheet_name) = (sheet.file(), sheet.name());
-    let cell_at = |index: usize| columns[index].map_or(RawCell::Empty, |col| sheet.cell(row, col));
+    let (file, sheet_name, row_num) = (sheet.file(), sheet.name(), row.row_num());
+    let cell_at = |index: usize| columns[index].map_or(RawCell::Empty, |col| row.cell(col));
 
     let mut values = Vec::with_capacity(24);
     for index in 0..24 {
@@ -279,18 +317,18 @@ fn read_row(
         let field = OUTPUT_FIELDS[index];
         let value = if index == OTHER_PAYMENT {
             read_other_payment(&cell).map_err(|detail| {
-                data_error(file, sheet_name, row, field, cell.to_string(), detail)
+                data_error(file, sheet_name, row_num, field, cell.to_string(), detail)
             })?
         } else if index == SUBSIDY_AMOUNT {
             let amount = cell_amount(&cell)
                 .map_err(|detail| {
-                    data_error(file, sheet_name, row, field, cell.to_string(), detail)
+                    data_error(file, sheet_name, row_num, field, cell.to_string(), detail)
                 })?
                 .ok_or_else(|| {
                     data_error(
                         file,
                         sheet_name,
-                        row,
+                        row_num,
                         field,
                         cell.to_string(),
                         "补贴金额为空或无法解析，不得参与求和".to_string(),
@@ -301,15 +339,15 @@ fn read_row(
             cell_ratio(&cell)
                 .map(|ratio| ratio.map_or(Value::Empty, Value::Ratio))
                 .map_err(|detail| {
-                    data_error(file, sheet_name, row, field, cell.to_string(), detail)
+                    data_error(file, sheet_name, row_num, field, cell.to_string(), detail)
                 })?
         } else if matches!(COLUMN_TYPES[index], ColumnType::Decimal(_)) {
             cell_amount(&cell).map(amount_value).map_err(|detail| {
-                data_error(file, sheet_name, row, field, cell.to_string(), detail)
+                data_error(file, sheet_name, row_num, field, cell.to_string(), detail)
             })?
         } else {
             text_value(cell_text_tolerant(&cell).map_err(|detail| {
-                data_error(file, sheet_name, row, field, cell.to_string(), detail)
+                data_error(file, sheet_name, row_num, field, cell.to_string(), detail)
             })?)
         };
         values.push(value);
@@ -385,11 +423,19 @@ fn output_columns() -> Vec<Column> {
 
 impl RefundJob {
     /// 逐张遍历本类别原始补贴明细的批次表；回款清洗与台账共用同一读取规则。
+    /// 优先复用清洗阶段已捕获的本店批次快照，缺失时直接读盘。
     pub(crate) fn for_each_batch_sheet(
         &self,
         input_dir: &Path,
-        visit: impl FnMut(&BatchSheet) -> Result<(), ProcessError>,
+        cached: Option<&[CachedBatchSheet]>,
+        mut visit: impl FnMut(&BatchSheet<'_>) -> Result<(), ProcessError>,
     ) -> Result<(), ProcessError> {
+        if let Some(sheets) = cached {
+            for sheet in sheets {
+                visit(&sheet.as_batch_sheet())?;
+            }
+            return Ok(());
+        }
         for_each_batch_sheet(self.0, input_dir, visit)
     }
 
@@ -400,47 +446,117 @@ impl RefundJob {
     }
 }
 
-/// 原始补贴明细中的一张批次表：已排除`汇总`，已定位表头（§7.1）。
-/// 字段映射与必需字段校验由调用方按各自输出完成。
-pub(crate) struct BatchSheet {
+/// 清洗阶段捕获的本店原始批次表快照（只保留命中的本店行），供台账直接复用、避免重复读盘。
+#[derive(Debug)]
+pub(crate) struct CachedBatchSheet {
     file: String,
-    grid: SheetGrid,
+    name: String,
     header: Vec<String>,
-    header_row: u32,
+    rows: Vec<(u32, Vec<RawCell>)>,
 }
 
-impl BatchSheet {
+impl CachedBatchSheet {
+    fn as_batch_sheet(&self) -> BatchSheet<'_> {
+        BatchSheet {
+            file: &self.file,
+            name: &self.name,
+            header: &self.header,
+            cells: BatchCells::Cached(&self.rows),
+        }
+    }
+}
+
+/// 原始补贴明细中的一张批次表：已排除`汇总`，已定位表头（§7.1）。
+/// 字段映射与必需字段校验由调用方按各自输出完成。
+pub(crate) struct BatchSheet<'a> {
+    file: &'a str,
+    name: &'a str,
+    header: &'a [String],
+    cells: BatchCells<'a>,
+}
+
+enum BatchCells<'a> {
+    Live {
+        grid: &'a SheetGrid,
+        header_row: u32,
+    },
+    Cached(&'a [(u32, Vec<RawCell>)]),
+}
+
+pub(crate) enum BatchRow<'a> {
+    Live { grid: &'a SheetGrid, row: u32 },
+    Cached { row: u32, cells: &'a [RawCell] },
+}
+
+impl BatchRow<'_> {
+    pub(crate) fn row_num(&self) -> u32 {
+        match self {
+            Self::Live { row, .. } | Self::Cached { row, .. } => *row,
+        }
+    }
+
+    pub(crate) fn cell(&self, col: u32) -> RawCell {
+        match self {
+            Self::Live { grid, row } => grid.cell(*row, col),
+            Self::Cached { cells, .. } => col
+                .checked_sub(1)
+                .and_then(|idx| cells.get(idx as usize))
+                .cloned()
+                .unwrap_or(RawCell::Empty),
+        }
+    }
+
+    /// 该行商户编码（去首尾空白）精确等于`merchant`。
+    pub(crate) fn merchant_matches(&self, col: u32, merchant: &str) -> bool {
+        self.merchant_matches_any(col, &[merchant])
+    }
+
+    /// 该行商户编码（去首尾空白）命中集合中的任一商户号。
+    pub(crate) fn merchant_matches_any(&self, col: u32, merchants: &[&str]) -> bool {
+        let value = self.cell(col).to_string();
+        let trimmed = value.trim();
+        merchants.contains(&trimmed)
+    }
+}
+
+impl BatchSheet<'_> {
     pub(crate) fn file(&self) -> &str {
-        &self.file
+        self.file
     }
 
     pub(crate) fn name(&self) -> &str {
-        self.grid.name()
+        self.name
     }
 
     /// 实际表头，首尾空白已去除；列位置为 Excel 列号减 1。
     pub(crate) fn header(&self) -> &[String] {
-        &self.header
+        self.header
     }
 
-    /// 表头下一行至最后一个实际有值行（Excel 行号）。
-    pub(crate) fn data_rows(&self) -> std::ops::RangeInclusive<u32> {
-        self.header_row + 1..=self.grid.last_value_row().unwrap_or(self.header_row)
-    }
-
-    pub(crate) fn cell(&self, row: u32, col: u32) -> RawCell {
-        self.grid.cell(row, col)
-    }
-
-    /// 该行商户编码（去首尾空白）精确等于`merchant`。
-    pub(crate) fn merchant_matches(&self, row: u32, col: u32, merchant: &str) -> bool {
-        self.cell(row, col).to_string().trim() == merchant
+    /// 按源顺序遍历表头之后的明细行（缓存快照仅含已命中的本店行）。
+    pub(crate) fn for_each_row(
+        &self,
+        mut visit: impl FnMut(&BatchRow<'_>) -> Result<(), ProcessError>,
+    ) -> Result<(), ProcessError> {
+        match self.cells {
+            BatchCells::Live { grid, header_row } => {
+                for row in header_row + 1..=grid.last_value_row().unwrap_or(header_row) {
+                    visit(&BatchRow::Live { grid, row })?;
+                }
+            }
+            BatchCells::Cached(rows) => {
+                for (row, cells) in rows {
+                    visit(&BatchRow::Cached { row: *row, cells })?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn structure_error(&self, detail: String) -> ProcessError {
         ProcessError::Structure {
-            file: self.file.clone(),
-            sheet: self.name().to_string(),
+            file: self.file.to_string(),
+            sheet: self.name.to_string(),
             detail,
         }
     }
@@ -450,31 +566,45 @@ impl BatchSheet {
 fn for_each_batch_sheet(
     config: &RefundConfig,
     input_dir: &Path,
-    mut visit: impl FnMut(&BatchSheet) -> Result<(), ProcessError>,
+    visit: impl FnMut(&BatchSheet<'_>) -> Result<(), ProcessError>,
 ) -> Result<(), ProcessError> {
     let path = source_file(config, input_dir)?;
+    for_each_batch_sheet_in_file(config, &path, visit)
+}
+
+fn for_each_batch_sheet_in_file(
+    config: &RefundConfig,
+    path: &Path,
+    mut visit: impl FnMut(&BatchSheet<'_>) -> Result<(), ProcessError>,
+) -> Result<(), ProcessError> {
     let file = path.file_name().unwrap().to_string_lossy().into_owned();
     let mut batch_sheets = 0usize;
     for_each_sheet(
-        &path,
+        path,
         |name| name.trim() != "汇总",
         |grid| {
             batch_sheets += 1;
-            let mut sheet = BatchSheet {
-                file: file.clone(),
-                grid,
-                header: Vec::new(),
-                header_row: 0,
-            };
-            sheet.header_row =
-                locate_header(&sheet.grid, config).map_err(|e| sheet.structure_error(e))?;
+            let header_row =
+                locate_header(&grid, config).map_err(|detail| ProcessError::Structure {
+                    file: file.clone(),
+                    sheet: grid.name().to_string(),
+                    detail,
+                })?;
             // 表头首尾空白不计入字段名，与表头定位一致。
-            sheet.header = sheet
-                .grid
-                .row_texts(sheet.header_row)
+            let header: Vec<String> = grid
+                .row_texts(header_row)
                 .iter()
                 .map(|name| name.trim().to_string())
                 .collect();
+            let sheet = BatchSheet {
+                file: &file,
+                name: grid.name(),
+                header: &header,
+                cells: BatchCells::Live {
+                    grid: &grid,
+                    header_row,
+                },
+            };
             visit(&sheet)
         },
     )?;
@@ -519,8 +649,57 @@ fn locate_header(sheet: &SheetGrid, config: &RefundConfig) -> Result<u32, String
     ))
 }
 
+/// 计算输入目录中主回款表（家电电脑、数码）的最新 4 位年份（若有）。
+fn latest_main_refund_year(files: &[PathBuf]) -> Option<u32> {
+    files
+        .iter()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?;
+            for config in [&APPLIANCE_CONFIG, &DIGITAL_CONFIG] {
+                if let Some(year) = filename_year(name, config.filename_suffix)
+                    .or_else(|| filename_year(name, config.short_filename_suffix))
+                    && let Ok(year) = year.parse::<u32>()
+                {
+                    return Some(year);
+                }
+            }
+            None
+        })
+        .max()
+}
+
+/// 查找可选的智能家居回款源文件（§11）：
+/// 若目录存在主回款表则限定为最新主回款年份（防止混入旧年份），
+/// 否则在全部 `yyyy智能家居` 候选中取最新年份；无匹配文件时返回 `Ok(None)`。
+pub(crate) fn smart_home_source_file(input_dir: &Path) -> Result<Option<PathBuf>, ProcessError> {
+    let files = list_excel_files(input_dir)?;
+    let year_filter = latest_main_refund_year(&files);
+    let candidates: Vec<_> = files
+        .into_iter()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?;
+            let year = filename_year(name, SMART_HOME_SUFFIX)?
+                .parse::<u32>()
+                .ok()?;
+            if year_filter.is_some_and(|expected| year != expected) {
+                return None;
+            }
+            Some((path, year))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(pick_latest(candidates)))
+}
+
 /// §7.1、§8.1：先比较年份，同年优先选择“已经回款下发”。
 fn source_file(config: &RefundConfig, input_dir: &Path) -> Result<PathBuf, ProcessError> {
+    if config.category == Category::RefundSmartHome {
+        return smart_home_source_file(input_dir)?.ok_or_else(|| ProcessError::NoInput {
+            pattern: format!("yyyy{SMART_HOME_SUFFIX}（.xlsx 或 .xls）"),
+        });
+    }
     let candidates: Vec<_> = list_excel_files(input_dir)?
         .into_iter()
         .filter_map(|path| {
@@ -543,13 +722,21 @@ fn source_file(config: &RefundConfig, input_dir: &Path) -> Result<PathBuf, Proce
             ),
         });
     }
-    Ok(pick_latest(candidates))
+    Ok(candidates
+        .into_iter()
+        .max_by_key(|(_, key)| *key)
+        .expect("candidates non-empty")
+        .0)
 }
 
-fn run_refund(config: &RefundConfig, input_dir: &Path) -> Result<Table, ProcessError> {
+fn run_refund_on_file(
+    config: &RefundConfig,
+    path: &Path,
+) -> Result<(Table, Vec<CachedBatchSheet>), ProcessError> {
     let mut records: Vec<Vec<Value>> = Vec::new();
+    let mut cached_sheets: Vec<CachedBatchSheet> = Vec::new();
 
-    for_each_batch_sheet(config, input_dir, |sheet| {
+    for_each_batch_sheet_in_file(config, path, |sheet| {
         let mut columns: Vec<Option<u32>> = Vec::with_capacity(24);
         for synonyms in &config.field_synonyms {
             columns.push(
@@ -571,34 +758,50 @@ fn run_refund(config: &RefundConfig, input_dir: &Path) -> Result<Table, ProcessE
         }
 
         let dealer_col = columns[DEALER_CODE].expect("核销商编在 required_indices 中");
-        for row in sheet.data_rows() {
-            if !sheet.merchant_matches(row, dealer_col, config.dealer_code) {
-                continue;
+        let order_col = columns[MERCHANT_ORDER].expect("商户订单号为必需字段");
+        let width = sheet.header().len();
+        let mut matched_rows: Vec<(u32, Vec<RawCell>)> = Vec::new();
+
+        sheet.for_each_row(|row| {
+            if !row.merchant_matches_any(dealer_col, config.dealer_codes) {
+                return Ok(());
             }
-            let order_col = columns[MERCHANT_ORDER].expect("商户订单号为必需字段");
-            if sheet.cell(row, order_col).to_string().trim().is_empty() {
+            if row.cell(order_col).to_string().trim().is_empty() {
                 return Err(data_error(
                     sheet.file(),
                     sheet.name(),
-                    row,
+                    row.row_num(),
                     "商户订单号",
                     String::new(),
                     "筛选后的商户订单号不能为空".to_string(),
                 ));
             }
             records.push(read_row(sheet, row, &columns)?);
-        }
+            let raw_cells = (1..=width as u32).map(|col| row.cell(col)).collect();
+            matched_rows.push((row.row_num(), raw_cells));
+            Ok(())
+        })?;
+
+        cached_sheets.push(CachedBatchSheet {
+            file: sheet.file().to_string(),
+            name: sheet.name().to_string(),
+            header: sheet.header().to_vec(),
+            rows: matched_rows,
+        });
         Ok(())
     })?;
 
     let rows = classify_and_sink(records);
-    Ok(Table {
-        columns: output_columns(),
-        rows,
-    })
+    Ok((
+        Table {
+            columns: output_columns(),
+            rows,
+        },
+        cached_sheets,
+    ))
 }
 
-/// 按`商户订单号`、`交易参考号`分别汇总回款明细"正常区域"（排除第7.5/8.6节
+/// 按`商户订单号`、`交易参考号`分别汇总回款明细"正常区域"（排除第7.5/8.6/11节
 /// 沉底的粉色重复记录）全部`补贴金额`（未去重，归一化尾随零后转文本比较，不静默舍入超两位小数）。
 pub(crate) struct RefundSubsidyIndex {
     by_order: MultiValueIndex,
@@ -607,15 +810,39 @@ pub(crate) struct RefundSubsidyIndex {
 
 impl RefundSubsidyIndex {
     /// 只索引回款正常区域（非粉色）的补贴金额。
+    #[cfg(test)]
     pub(super) fn from_table(refund_table: &Table) -> Self {
-        let mut by_order = MultiValueIndex::new();
-        let mut by_reference = MultiValueIndex::new();
+        Self::from_tables(refund_table, None, "")
+    }
 
+    /// 合并索引主回款明细与可选同年份智能家居回款（按 `merchant` 筛选核销商编）的正常区域（非粉色）。
+    pub(super) fn from_tables(
+        main_refund: &Table,
+        smart_home_refund: Option<&Table>,
+        merchant: &str,
+    ) -> Self {
+        let mut index = Self {
+            by_order: MultiValueIndex::new(),
+            by_reference: MultiValueIndex::new(),
+        };
+        index.insert_table(main_refund, None);
+        if let Some(smart_home) = smart_home_refund {
+            index.insert_table(smart_home, Some(merchant));
+        }
+        index
+    }
+
+    fn insert_table(&mut self, refund_table: &Table, merchant_filter: Option<&str>) {
         for row in refund_table
             .rows
             .iter()
             .filter(|r| r.fill != Some(Fill::Pink))
         {
+            if let Some(merchant) = merchant_filter
+                && row.values[DEALER_CODE].text_or_empty().trim() != merchant
+            {
+                continue;
+            }
             let Value::Decimal(subsidy) = &row.values[SUBSIDY_AMOUNT] else {
                 continue;
             };
@@ -625,19 +852,16 @@ impl RefundSubsidyIndex {
             if let Value::Text(order_no) = &row.values[MERCHANT_ORDER] {
                 let key = order_no.trim();
                 if !key.is_empty() {
-                    by_order.insert(key.to_string(), subsidy_text.clone());
+                    self.by_order.insert(key.to_string(), subsidy_text.clone());
                 }
             }
             if let Value::Text(reference) = &row.values[REFERENCE] {
                 let key = reference.trim();
                 if !key.is_empty() {
-                    by_reference.insert(key.to_string(), subsidy_text.clone());
+                    self.by_reference
+                        .insert(key.to_string(), subsidy_text.clone());
                 }
             }
-        }
-        Self {
-            by_order,
-            by_reference,
         }
     }
 
@@ -753,7 +977,7 @@ mod tests {
             merchant_order_no.to_string(),
             transaction_order_no.to_string(),
             "企业甲".to_string(),
-            APPLIANCE_CONFIG.dealer_code.to_string(),
+            APPLIANCE_CONFIG.dealer_codes[0].to_string(),
             "0.00".to_string(),
             "100.00".to_string(),
             "90.00".to_string(),
@@ -854,7 +1078,7 @@ mod tests {
                 (0, label),
                 (2, "SAME-REF"),
                 (3, order),
-                (6, DIGITAL_CONFIG.dealer_code),
+                (6, DIGITAL_CONFIG.dealer_codes[0]),
                 (10, amount),
                 (19, "SAME-INVOICE"),
             ] {
@@ -1257,7 +1481,7 @@ mod tests {
             "REF1".to_string(),
             "M1".to_string(),
             "企业甲".to_string(),
-            DIGITAL_CONFIG.dealer_code.to_string(),
+            DIGITAL_CONFIG.dealer_codes[0].to_string(),
             "-".to_string(),
             "100.00".to_string(),
             "10.00".to_string(),
@@ -1528,7 +1752,7 @@ mod tests {
 
         write_mer_file(
             &dir,
-            APPLIANCE_CONFIG.dealer_code,
+            APPLIANCE_CONFIG.dealer_codes[0],
             &[("M1", "REF-MATCH-123")],
         );
         write_workbook(
@@ -1553,7 +1777,7 @@ mod tests {
 
         write_mer_file(
             &dir,
-            APPLIANCE_CONFIG.dealer_code,
+            APPLIANCE_CONFIG.dealer_codes[0],
             &[("M1", "REF-A"), ("M1", "REF-B")],
         );
         write_workbook(
@@ -1677,6 +1901,242 @@ mod tests {
             "expected structure error, got {err:?}"
         );
         assert!(err.to_string().contains("缺少任何批次明细工作表"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const SMART_HOME_HEADER: [&str; 16] = [
+        "端口情况",
+        "拨付批次",
+        "提交时间",
+        "商户订单号",
+        "参考号",
+        "销售企业名称",
+        "商户编号",
+        "核销日期",
+        "商品编码",
+        "销售金额",
+        "补贴金额",
+        "补贴比例/补贴限额",
+        "SN码",
+        "所在地区",
+        "类别",
+        "商品名称",
+    ];
+
+    fn smart_home_full_header() -> Vec<&'static str> {
+        let mut h = SMART_HOME_HEADER.to_vec();
+        h.extend(["发票号码", "ID"]);
+        h
+    }
+
+    fn smart_home_row(
+        batch: &str,
+        order: &str,
+        reference: &str,
+        merchant: &str,
+        subsidy: &str,
+        category_and_product: (&str, &str),
+        invoice: &str,
+    ) -> Vec<String> {
+        let (category, product) = category_and_product;
+        vec![
+            "2026智能家居".into(),
+            batch.into(),
+            "2026-09-29 17:06:14".into(),
+            order.into(),
+            reference.into(),
+            "北国商城股份有限公司".into(),
+            merchant.into(),
+            "20260901".into(),
+            "6937241126982".into(),
+            "1699.00".into(),
+            subsidy.into(),
+            "0.15".into(),
+            "SN001".into(),
+            "智能家居-石家庄".into(),
+            category.into(),
+            product.into(),
+            invoice.into(),
+            "ID001".into(),
+        ]
+    }
+
+    #[test]
+    fn smart_home_keeps_both_own_merchants_sinks_duplicates_and_matches_same_year() {
+        let dir = unique_temp_path("refund-smart-home");
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = smart_home_full_header();
+
+        // 无文件时可选跳过。
+        assert_eq!(smart_home_source_file(&dir).unwrap(), None);
+        assert!(
+            REFUND_SMART_HOME
+                .run_optional_shared(&dir, &mut PipelineContext::new())
+                .unwrap()
+                .is_none()
+        );
+
+        // 存在 2026 主回款（即使混有 2025 数码主回款）时统一忽略旧年份 2025智能家居（§11.1）。
+        write_workbook(
+            &dir.join("2026年以旧换新补贴明细.xlsx"),
+            &[("批次1", &APPLIANCE_HEADER, &[])],
+        );
+        write_workbook(
+            &dir.join("2025年数码补贴明细.xlsx"),
+            &[("批次1", &header, &[])],
+        );
+        write_workbook(&dir.join("2025智能家居.xlsx"), &[("第一批", &header, &[])]);
+        assert_eq!(smart_home_source_file(&dir).unwrap(), None);
+
+        // 放入同年份 2026智能家居.xlsx：保留两个本店商编，排除他店与汇总，跨批次沉底标粉。
+        write_workbook(
+            &dir.join("2026智能家居.xlsx"),
+            &[
+                (
+                    "第一批",
+                    &header,
+                    &[
+                        smart_home_row(
+                            "B1",
+                            "ORD-DUP",
+                            "REF-DUP",
+                            MERCHANT_APPLIANCE,
+                            "100.00",
+                            ("JZ79-智能吸油烟机", "海尔烟机"),
+                            "INV-1",
+                        ),
+                        smart_home_row(
+                            "B1",
+                            "ORD-OTHER",
+                            "REF-OTHER",
+                            "89813015722APU8",
+                            "50.00",
+                            ("JZ79-智能吸油烟机", "他店商品"),
+                            "INV-X",
+                        ),
+                    ],
+                ),
+                (
+                    "第二批",
+                    &header,
+                    &[
+                        smart_home_row(
+                            "B2",
+                            "ORD-DUP",
+                            "REF-DUP",
+                            MERCHANT_APPLIANCE,
+                            "100.00",
+                            ("JZ79-智能吸油烟机", "海尔烟机"),
+                            "INV-1",
+                        ),
+                        smart_home_row(
+                            "B2",
+                            "ORD-DIG",
+                            "REF-DIG",
+                            MERCHANT_DIGITAL,
+                            "119.85",
+                            ("JZ33-智能耳机", "OPPO耳机"),
+                            "INV-2",
+                        ),
+                        smart_home_row(
+                            "B2",
+                            "ORD-NEG",
+                            "REF-NEG",
+                            MERCHANT_APPLIANCE,
+                            "-50.00",
+                            ("JZ94-智能饮水和净水机", "海尔净水"),
+                            "INV-3",
+                        ),
+                    ],
+                ),
+                ("汇总", &["商户编号"], &[vec![MERCHANT_APPLIANCE.into()]]),
+            ],
+        );
+
+        let mut ctx = PipelineContext::new();
+        let table = REFUND_SMART_HOME
+            .run_optional_shared(&dir, &mut ctx)
+            .unwrap()
+            .expect("should load 2026智能家居.xlsx");
+        assert_eq!(table.columns.len(), 24);
+        // 4 条本店记录：正常区 2 条（B2 的 ORD-DUP 与 ORD-DIG），粉色沉底 2 条（B1 的 ORD-DUP 与 ORD-NEG）。
+        assert_eq!(table.rows.len(), 4);
+        assert_eq!(
+            table
+                .rows
+                .iter()
+                .map(|r| (
+                    r.values[0].text_or_empty(),
+                    r.values[MERCHANT_ORDER].text_or_empty(),
+                    r.values[DEALER_CODE].text_or_empty(),
+                    r.fill,
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("B2", "ORD-DUP", MERCHANT_APPLIANCE, None),
+                ("B2", "ORD-DIG", MERCHANT_DIGITAL, None),
+                ("B1", "ORD-DUP", MERCHANT_APPLIANCE, Some(Fill::Pink)),
+                ("B2", "ORD-NEG", MERCHANT_APPLIANCE, Some(Fill::Pink)),
+            ]
+        );
+        // 核对字段映射：参考号、编码品类、发票号、比例。
+        assert_eq!(
+            table.rows[1].values[REFERENCE],
+            Value::Text("REF-DIG".into())
+        );
+        assert_eq!(
+            table.rows[1].values[16],
+            Value::Text("JZ33-智能耳机".into())
+        );
+        assert_eq!(table.rows[1].values[19], Value::Text("INV-2".into()));
+        assert_eq!(
+            table.rows[1].values[RATIO],
+            Value::Ratio(Decimal::new(15, 2))
+        );
+
+        // RefundSubsidyIndex 按商户号过滤智能家居正常区，且跨表冲突按歧义处理。
+        let make_main_row = |order: &str, reference: &str, subsidy: Decimal| {
+            let mut values = vec![Value::Empty; 24];
+            values[REFERENCE] = Value::Text(reference.into());
+            values[MERCHANT_ORDER] = Value::Text(order.into());
+            values[DEALER_CODE] = Value::Text(MERCHANT_APPLIANCE.into());
+            values[SUBSIDY_AMOUNT] = Value::Decimal(subsidy);
+            Row { values, fill: None }
+        };
+        let main_with_conflict = Table {
+            columns: output_columns(),
+            rows: vec![
+                // 与智能家居 ORD-DUP 金额不同（200.00 vs 100.00）→ 跨表冲突按歧义返回 None。
+                make_main_row("ORD-DUP", "REF-MAIN", Decimal::new(20000, 2)),
+                // 与智能家居 ORD-SH-APP 金额相同（254.85）→ 去重后唯一命中。
+                make_main_row("ORD-SH-APP", "REF-SH-APP", Decimal::new(25485, 2)),
+            ],
+        };
+        let app_idx =
+            RefundSubsidyIndex::from_tables(&main_with_conflict, Some(&table), MERCHANT_APPLIANCE);
+        assert_eq!(app_idx.matched("ORD-DUP", ""), None); // 跨表不同金额冲突 → 歧义
+        assert_eq!(
+            app_idx.matched("ORD-SH-APP", ""),
+            Some(Decimal::new(25485, 2))
+        );
+        assert_eq!(app_idx.matched("ORD-DIG", "REF-DIG"), None); // 数码商编不混入家电索引
+        assert_eq!(app_idx.matched("ORD-NEG", "REF-NEG"), None); // 粉色沉底行不入索引
+
+        let empty_main = Table {
+            columns: output_columns(),
+            rows: vec![],
+        };
+        let dig_idx = RefundSubsidyIndex::from_tables(&empty_main, Some(&table), MERCHANT_DIGITAL);
+        assert_eq!(dig_idx.matched("ORD-DIG", ""), Some(Decimal::new(11985, 2)));
+        assert_eq!(dig_idx.matched("ORD-DUP", "REF-DUP"), None);
+
+        // 缓存复用：重复调用命中同一份 Rc<Table>，且同时缓存了原始批次快照。
+        let cached = REFUND_SMART_HOME
+            .run_optional_shared(&dir, &mut ctx)
+            .unwrap()
+            .unwrap();
+        assert!(Rc::ptr_eq(&table, &cached));
+        assert!(ctx.refund_sheets(Category::RefundSmartHome).is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

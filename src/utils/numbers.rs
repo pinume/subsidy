@@ -35,9 +35,14 @@ mod tests {
 
     #[test]
     fn to_cents_accepts_within_tolerance() {
-        // cleaning-rules.md 10.4 节示例尾差值；作为 f64 字面量时与 299.85 是同一个比特模式。
+        // cleaning-rules.md 10.4 节：与最近两位小数之差 <= 0.000001 时按该两位小数输出，超出则拒收。
         let value = Decimal::from_f64(299.85).unwrap();
         assert_eq!(to_cents(value), Some(dec("299.85")));
+        assert_eq!(to_cents(dec("299.850001")), Some(dec("299.85")));
+        assert_eq!(to_cents(dec("299.849999")), Some(dec("299.85")));
+        assert_eq!(to_cents(dec("-0.0000005")), Some(dec("0.00")));
+        assert_eq!(to_cents(dec("299.8500011")), None);
+        assert_eq!(to_cents(dec("299.8499989")), None);
     }
 
     #[test]

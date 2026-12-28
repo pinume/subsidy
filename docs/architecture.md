@@ -6,8 +6,8 @@
 
 | 模块 | 职责与边界 |
 |---|---|
-| `app/runner.rs` | 运行锁、8类清洗调度、逐类发布调用与失败隔离 |
-| `app/reports.rs` | 读取现有标准明细生成两份工作簿；隔离4份报表的生成与发布 |
+| `app/runner.rs` | 运行锁、8类必需及1类可选清洗调度、逐类发布调用与失败隔离 |
+| `app/reports.rs` | 读取现有标准明细生成两份工作簿；隔离必出与可选台账及全部报表的生成与发布 |
 | `jobs/` | 文件识别、结构校验、字段转换、匹配和填色；返回 `Table`，由调度器发布 |
 | `model/`、`utils/` | 数据模型及共用转换规则，独立于任务和文件 I/O |
 | `io/paths.rs` | 文件识别、输出目录和真实路径保护 |
@@ -18,7 +18,7 @@
 | `reporting/summary_data.rs` | 汇总指标、品类品牌与收尾表、两表共用的上传分类、异常行索引 |
 | `reporting/summary_wb.rs`、`finance_wb.rs` | 分别生成汇总和财务统筹工作簿 |
 | `reporting/reconciler.rs`、`unique_index.rs` | 财务统筹对账匹配与业务键唯一性/冲突告警 |
-| `reporting/ledger.rs` | 读取原始数据并生成两份台账 |
+| `reporting/ledger.rs` | 读取原始数据并生成家电、数码及可选智能家居台账 |
 | `reporting/excel.rs`、`styles.rs` | 统一排版、类型写入与报表错误 |
 
 ## 规则所有者
@@ -33,8 +33,8 @@
 - 原始发票读取与商品前缀清洗（清洗与台账共用）→ `invoice::load_records` / `invoice::clean_product_name` (`src/jobs/invoice.rs`)
 - 上传状态匹配 (§10.12.2) 与家电订单号补参考号（台账 §6.2.4）→ `UploadStatusIndex` / `uploaded::appliance_references_by_order` (`src/jobs/uploaded.rs`)
 - 回款补贴匹配 → `RefundSubsidyIndex` (`src/jobs/refund.rs`)
-- 回款源表读取（文件选择、`汇总`排除、表头定位与去空白）→ `RefundJob::for_each_batch_sheet` / `BatchSheet` (`src/jobs/refund.rs`)，回款清洗与台账共用
-- 回款源字段同义词 → `RefundJob::source_synonyms` (`src/jobs/refund.rs`)，按输出字段名查询，家电台账复用
+- 回款源表读取（文件选择、同年份可选智能家居定位 `smart_home_source_file`、`汇总`排除、表头定位与去空白）→ `RefundJob::for_each_batch_sheet` / `BatchSheet` (`src/jobs/refund.rs`)，回款清洗与台账共用
+- 回款源字段同义词 → `RefundJob::source_synonyms` (`src/jobs/refund.rs`)，按输出字段名查询，家电及智能家居家电台账复用
 - 银联权威参考号 → `unionpay::authority_references`；收款单备注索引 → `receipts::remark_index`
 - 销售用券参考号修正、备注级联、匹配统计 → `SalesCouponReconciler` (`src/jobs/coupons.rs`)
 - 清洗中间表与索引的按需加载、缓存 → `PipelineContext` (`src/jobs/context.rs`)，索引构建由各业务模块负责；整表共享使用 `Job::run_shared`
@@ -49,17 +49,17 @@
 
 ```text
 源目录校验 → 国补明细/.combine.lock 文件锁
-  → 按 registry 顺序清洗、校验、逐文件发布8类明细
-  → 八类全部成功：加载6份共同明细 → 汇总工作簿
+  → 按 registry 顺序清洗、校验、逐文件发布8类必出明细及同年份可选智能家居回款明细
+  → 已执行清洗全部成功：加载6份必出共同明细（及本次产出的智能家居回款明细）→ 汇总工作簿
       → 复用共同明细，额外读取银联明细 → 财务统筹工作簿
     否则：保留这两份已有工作簿
-  → 读取原始补贴明细及最新原始发票 → 家电台账、数码台账
+  → 读取原始补贴明细及最新原始发票 → 家电台账、数码台账及可选智能家居台账（双工作表）
   → 逐文件发布、汇总退出状态、释放锁
 ```
 
-- 清洗：`PipelineContext` 只缓存下游读取的表，通过 `Job::run_shared` 共用 `Rc<Table>`。索引按需构建，表和索引仅缓存成功结果。各类输出由调度器发布。
-- 汇总与财务统筹：仅在八类清洗全部成功时生成，CLI 共享一次标准明细加载，汇总直接复用清洗阶段记录的 `AnomalyColors` 内存行号。任一清洗失败则保留这两份已有文件。共同输入失败影响两份工作簿，单份计算、写出或发布失败限于当前工作簿。
-- 台账：`LedgerBatch` 优先复用清洗阶段已成功读取的原始发票记录（`InvoiceJob` 失败时自行重读），并共用首次成功构建的发票索引。构建失败时，下一份台账重新尝试。本店筛选为零行时仍校验发票。
+- 清洗：`PipelineContext` 只缓存下游读取的表，通过 `Job::run_shared` / `Job::run_optional_shared` 共用 `Rc<Table>`。索引按需构建，表和索引仅缓存成功结果。各类输出由调度器发布。
+- 汇总与财务统筹：仅在全部已执行清洗成功时生成，CLI 共享一次标准明细加载，汇总直接复用清洗阶段记录的 `AnomalyColors` 内存行号。任一清洗失败则保留这两份已有文件。共同输入失败影响两份工作簿，单份计算、写出或发布失败限于当前工作簿。
+- 台账：`LedgerBatch` 优先复用清洗阶段已成功读取的原始回款本店批次快照与原始发票记录（对应清洗失败时自行读盘），并共用首次成功构建的发票索引与家电参考号索引。构建失败时，下一份台账重新尝试。本店筛选为零行时仍校验发票；无同年份 `yyyy智能家居` 时跳过 `智能家居台账.xlsx` 并清理已有旧文件。
 - 回款：按工作表顺序读取和处理，遇到首个错误即返回。跳过名为「汇总」的表；XLSX 按需读取单元格区域，XLS 由 Calamine 打开工作簿时解析。
 
 ## Excel 边界

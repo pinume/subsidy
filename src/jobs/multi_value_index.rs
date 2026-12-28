@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 /// 候选值优先判定结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,12 +35,12 @@ impl PriorityOutcome {
     }
 }
 
-/// `字段值 → 该值下全部候选（未去重）`，封装歧义判定与唯一值提取；
+/// `字段值 → 唯一候选（Some）或已歧义（None）`，封装歧义判定与唯一值提取；
 /// 用于按某个匹配键在另一数据源中查找唯一命中值的场景（如销售用券情况统计第10.10/
 /// 10.12节、已上传数据与回款明细的匹配）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MultiValueIndex {
-    map: HashMap<String, Vec<String>>,
+    map: HashMap<String, Option<String>>,
 }
 
 impl MultiValueIndex {
@@ -50,22 +51,34 @@ impl MultiValueIndex {
     }
 
     pub(crate) fn insert(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.map.entry(key.into()).or_default().push(value.into());
+        let value = value.into();
+        match self.map.entry(key.into()) {
+            Entry::Vacant(entry) => {
+                entry.insert(Some(value));
+            }
+            Entry::Occupied(mut entry) => {
+                if let Some(existing) = entry.get()
+                    && existing != &value
+                {
+                    entry.insert(None);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn unique(&self, key: &str) -> Option<&str> {
+        self.map.get(key)?.as_deref()
     }
 
     pub(crate) fn resolve(&self, key: Option<&str>) -> PriorityOutcome {
         let Some(key) = key.filter(|k| !k.is_empty()) else {
             return PriorityOutcome::NoHit;
         };
-        let Some(hits) = self.map.get(key) else {
-            return PriorityOutcome::NoHit;
-        };
-        PriorityOutcome::resolve(hits)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn get(&self, key: &str) -> Option<&[String]> {
-        self.map.get(key).map(|v| v.as_slice())
+        match self.map.get(key) {
+            None => PriorityOutcome::NoHit,
+            Some(Some(value)) => PriorityOutcome::Unique(value.clone()),
+            Some(None) => PriorityOutcome::Ambiguous,
+        }
     }
 
     #[cfg(test)]
@@ -144,10 +157,8 @@ mod tests {
         assert_eq!(index.resolve(Some("")), PriorityOutcome::NoHit);
         assert_eq!(index.resolve(None), PriorityOutcome::NoHit);
 
-        assert_eq!(
-            index.get("DOC1"),
-            Some(&["INV1".to_string(), "INV1".to_string()][..])
-        );
-        assert_eq!(index.get("NONE"), None);
+        assert_eq!(index.unique("DOC1"), Some("INV1"));
+        assert_eq!(index.unique("DOC2"), None);
+        assert_eq!(index.unique("NONE"), None);
     }
 }
