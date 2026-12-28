@@ -1952,6 +1952,50 @@ mod tests {
         );
     }
 
+    /// 报表规则第4.2.1节：参考号去掉首尾空白后匹配，空格不同仍是同一参考号。
+    #[test]
+    fn reference_match_ignores_edge_whitespace() {
+        let text = |value: &str| Data::String(value.into());
+        let sales = SheetData::new(vec![
+            vec![text("财务大类"), text("品牌"), text("参考号")],
+            vec![text("冰箱"), text("海尔"), text(" REF ")],
+        ]);
+        let header = vec![
+            text("实时清分UUID"),
+            text("检索参考号"),
+            text("发票号码"),
+            text("状态"),
+            text("提交时间"),
+            text("更新时间"),
+            text("补贴金额"),
+        ];
+        let row = |uuid: &str, reference: &str, amount: i64| {
+            vec![
+                text(uuid),
+                text(reference),
+                text(""),
+                text("已回款"),
+                text("2026-12-12 09:00:00"),
+                text("2026-12-12 10:00:00"),
+                Data::Int(amount),
+            ]
+        };
+        let uploads = SheetData::new(vec![header, row("U1", "REF", 100)]);
+        let empty = SheetData::new(vec![uploads[0].clone()]);
+        let invoices = SheetData::new(vec![vec![text("数电发票号码"), text("大类"), text("品牌")]]);
+        let current = CurrentUploads::from_sheets(&uploads, &empty).unwrap();
+        let (classified, _) =
+            classify_uploads(&sales, &uploads, &empty, &current, &invoices).unwrap();
+        let matched = classified
+            .iter()
+            .find(|row| row.subsidy == Decimal::from(100))
+            .unwrap();
+        assert_eq!(
+            (matched.category.as_str(), matched.brand.as_str()),
+            ("冰箱", "海尔")
+        );
+    }
+
     #[test]
     fn unparsed_submit_time_is_omitted_and_warned() {
         let text = |value: &str| Data::String(value.into());

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::data::{CellKind, CommonInputs, ReportColumn, SheetData};
 use super::excel::{ReportError, ReportSheetBuilder, is_blank_cell, parse_cell_datetime};
-use super::reader::{HeaderMap, cell_to_raw_string, cell_to_string};
+use super::reader::{HeaderMap, cell_to_string};
 use super::reconciler::TransactionReconciler;
 use super::styles::StylePool;
 use super::unique_index::UniqueIndex;
@@ -160,8 +160,8 @@ fn build_final_match_sheet(
             sheet.write_cell(cur_row, index as u16 + 1, column.kind, column.cell(row))?;
         }
 
-        // §5.1.1：参考号不作去空格或模糊匹配，按清洗明细原值精确比对。
-        let ref_num = cell_to_raw_string(&row[s_ref_idx]);
+        // §5.1.1：参考号经 cell_to_string 去掉首尾空白后精确比对。
+        let ref_num = cell_to_string(&row[s_ref_idx]);
         let remark = cell_to_string(&row[s_rem_idx]);
         let rec = reconciler.reconcile(&ref_num, &remark);
 
@@ -1766,15 +1766,24 @@ mod tests {
             &root,
             "已上传家电电脑.xlsx",
             &app_headers,
-            &[&[
-                ("实时清分UUID", "U1"),
-                ("商户号", "89813015722APT1"),
-                ("检索参考号", "REF-INV"),
-                ("状态", "已回款"),
-                ("发票号码", "INV-2DIGIT"),
-                ("开票日期", "26-03-30"),
-                ("补贴金额", "100"),
-            ]],
+            &[
+                &[
+                    ("实时清分UUID", "U1"),
+                    ("商户号", "89813015722APT1"),
+                    ("检索参考号", "REF-INV"),
+                    ("状态", "已回款"),
+                    ("发票号码", "INV-2DIGIT"),
+                    ("开票日期", "26-03-30"),
+                    ("补贴金额", "100"),
+                ],
+                &[
+                    ("实时清分UUID", "U2"),
+                    ("商户号", "89813015722APT1"),
+                    ("检索参考号", " REF-PAD "),
+                    ("状态", "已回款"),
+                    ("补贴金额", "100"),
+                ],
+            ],
         );
         app_headers.clear();
         let path = root.join("finance.xlsx");
@@ -1785,11 +1794,13 @@ mod tests {
             .worksheet_range("最终匹配表（全部的国补发生数据上匹配）")
             .unwrap();
         let match_rows: Vec<_> = match_sheet.rows().collect();
-        // 行 1：" REF-PAD " 精确命中销售的 " REF-PAD "，且保留商品名称首尾空格。
+        // 行 1、行 2：参考号去掉首尾空白后都是 REF-PAD，命中同一销售和已上传记录；商品名称保留空格。
         assert_eq!(match_rows[1][21], Data::String("空调".into()));
         assert_eq!(match_rows[1][23], Data::String(" 美的空调 ".into()));
-        // 行 2："REF-PAD" 不得误命中带空格的 " REF-PAD "。
-        assert_eq!(match_rows[2][21], Data::Empty);
+        assert_eq!(match_rows[1][24], Data::String("已回款".into()));
+        assert_eq!(match_rows[2][21], Data::String("空调".into()));
+        assert_eq!(match_rows[2][23], Data::String(" 美的空调 ".into()));
+        assert_eq!(match_rows[2][24], Data::String("已回款".into()));
         // 行 3：发票兜底保留主要商品名称首尾空格。
         assert_eq!(match_rows[3][23], Data::String(" 海尔-冰箱-500 ".into()));
 

@@ -217,7 +217,8 @@ impl<'a> UploadSheet<'a> {
         Ok((current, duplicates))
     }
 
-    /// 报表规则第3.2节第5条：提取全部非空参考号记录及其`更新时间`，供调用方跨表合并后统一取最新。
+    /// 报表规则第3.2节第5条、第5.1.1节：提取全部非空参考号记录及其`更新时间`，供调用方跨表合并后统一取最新。
+    /// 参考号经 `cell_to_string` 去掉首尾空白。
     pub fn reference_rows(&self) -> Result<Vec<ReferenceRow<'a>>, String> {
         let reference_idx = self.rows.header.require("检索参考号", self.label)?;
         let updated_idx = self.rows.header.require("更新时间", self.label)?;

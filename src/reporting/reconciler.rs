@@ -154,7 +154,7 @@ impl TransactionReconciler {
         let mut sales_map = UniqueIndex::default();
         let mut sales_documents = UniqueIndex::default();
         for row in &sales[1..] {
-            let reference_no = cell_to_raw_string(&row[sales_reference_idx]);
+            let reference_no = cell_to_string(&row[sales_reference_idx]);
             if reference_no.is_empty() {
                 continue;
             }
@@ -195,6 +195,7 @@ impl TransactionReconciler {
         reference_no: &str,
         store_remark: &str,
     ) -> ReconciledTransaction<'a> {
+        let reference_no = reference_no.trim();
         let upload_entry = self.upload_map.get(reference_no);
         let invoice_no = match upload_entry {
             Some(entry) if !entry.invoice_no.is_empty() => entry.invoice_no.as_str(),
@@ -553,11 +554,9 @@ mod tests {
             reconciler.reconcile("padded", "").model(),
             " 小天鹅-洗衣机-TG12TP3 "
         );
-        assert!(
-            reconciler
-                .reconcile("spaced-reference", "")
-                .product
-                .is_none()
+        assert_eq!(
+            reconciler.reconcile(" spaced-reference ", "").model(),
+            "OPPO手机"
         );
         let returned = reconciler.reconcile("complete", "已退货");
         assert_eq!(returned.status, "已退货");
