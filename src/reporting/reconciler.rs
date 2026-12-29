@@ -558,6 +558,10 @@ mod tests {
             reconciler.reconcile(" spaced-reference ", "").model(),
             "OPPO手机"
         );
+        assert_eq!(
+            reconciler.reconcile("spaced-reference", "").model(),
+            "OPPO手机"
+        );
         let returned = reconciler.reconcile("complete", "已退货");
         assert_eq!(returned.status, "已退货");
         assert_eq!(returned.brand(), "美的");

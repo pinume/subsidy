@@ -1958,7 +1958,7 @@ mod tests {
         let text = |value: &str| Data::String(value.into());
         let sales = SheetData::new(vec![
             vec![text("财务大类"), text("品牌"), text("参考号")],
-            vec![text("冰箱"), text("海尔"), text(" REF ")],
+            vec![text("冰箱"), text("海尔"), text(" REF")],
         ]);
         let header = vec![
             text("实时清分UUID"),
@@ -1980,7 +1980,7 @@ mod tests {
                 Data::Int(amount),
             ]
         };
-        let uploads = SheetData::new(vec![header, row("U1", "REF", 100)]);
+        let uploads = SheetData::new(vec![header, row("U1", "REF ", 100)]);
         let empty = SheetData::new(vec![uploads[0].clone()]);
         let invoices = SheetData::new(vec![vec![text("数电发票号码"), text("大类"), text("品牌")]]);
         let current = CurrentUploads::from_sheets(&uploads, &empty).unwrap();

@@ -123,7 +123,7 @@ pub(crate) fn extract_unique_merchant_code(
     found_code.ok_or_else(|| format!("{}: 未找到任何有效商户号", file_label))
 }
 
-/// Convert calamine cell data to String without trimming string cells (§5.1.1 精确匹配用)。
+/// Convert calamine cell data to String without trimming string cells (§5.1.1 保留商品字段等文本原始空格用)。
 pub(crate) fn cell_to_raw_string(cell: &Data) -> String {
     match cell {
         Data::Empty => String::new(),
