@@ -8,11 +8,11 @@ use super::styles::StylePool;
 
 use super::data::{CommonInputs, ReportColumn};
 use super::summary_data::{
-    AnomalyColors, AnomalyDatasets, BrandOccurrence, CategoryBrandSummary, ClosingSummary,
-    CurrentUploads, DetailSection, OCCURRENCE_METRICS, SUMMARY_STATUSES, SummaryMetrics, summaries,
+    AnomalyColors, AnomalyDatasets, BrandOccurrence, ClosingSummary, CurrentUploads, DetailSection,
+    OCCURRENCE_METRICS, SummaryMetrics,
 };
 
-/// Generate Workbook 1: 国补上传情况汇总.xlsx (7 Sheets)
+/// Generate Workbook 1: 国补上传情况汇总.xlsx (6 Sheets)
 #[cfg(test)]
 pub(crate) fn generate_summary_workbook(
     input_dir: &Path,
@@ -37,10 +37,10 @@ pub(crate) fn generate_with_inputs(
         &inputs.dig_upload,
         &uploads,
     )?;
-    // 报表规则第4.2.1节：固定按北京时间（UTC+8）确定“今日”，避免 UTC 宿主机凌晨跨日偏移。
+    // 报表规则第4.7.1节：固定按北京时间（UTC+8）确定“今日”，避免 UTC 宿主机凌晨跨日偏移。
     let beijing = FixedOffset::east_opt(8 * 3600).expect("UTC+8 offset is valid");
     let today = Utc::now().with_timezone(&beijing).date_naive();
-    let (category_brands, closing, upload_warnings) = summaries(
+    let (closing, upload_warnings) = ClosingSummary::calculate_with_uploads(
         &inputs.sales,
         &inputs.app_upload,
         &inputs.dig_upload,
@@ -52,7 +52,7 @@ pub(crate) fn generate_with_inputs(
     let datasets = AnomalyDatasets::extract_with_uploads(inputs, colors, &uploads)?;
 
     build_summary_sheet(&mut workbook, &styles, &metrics)?;
-    build_category_brand_sheet(&mut workbook, &styles, &category_brands)?;
+    build_closing_sheet(&mut workbook, &styles, &closing)?;
     let mut warnings = Vec::new();
     if let Some(warning) = metrics.duplicate_warning() {
         warnings.push(warning);
@@ -71,7 +71,6 @@ pub(crate) fn generate_with_inputs(
         warnings.push(w);
     }
     build_occurrence_sheet(&mut workbook, &styles, &occurrence)?;
-    build_closing_sheet(&mut workbook, &styles, &closing)?;
 
     workbook
         .save(output_path)
@@ -209,145 +208,6 @@ impl ShownWan {
     fn unup(self) -> ClassWan {
         self.unpaid().sub(self.pass).sub(self.wait).sub(self.fail)
     }
-}
-
-/// 品类品牌汇总与收尾表共用的显示行：金额已换算为万元，`blank` 表示原始金额和数量都为 0。
-#[derive(Clone, Copy)]
-struct PairCells<const N: usize> {
-    amounts: [Decimal; N],
-    counts: [i64; N],
-    blank: [bool; N],
-}
-
-impl<const N: usize> PairCells<N> {
-    fn zero() -> Self {
-        Self {
-            amounts: [Decimal::ZERO; N],
-            counts: [0; N],
-            blank: [true; N],
-        }
-    }
-
-    fn set(&mut self, index: usize, amount: Decimal, count: i64) {
-        let wan = to_wan(amount);
-        self.counts[index] = count;
-        self.blank[index] = wan.is_zero() && count == 0;
-        if !self.blank[index] {
-            self.amounts[index] = wan;
-        }
-    }
-
-    fn add(&mut self, other: Self) {
-        for index in 0..N {
-            self.amounts[index] += other.amounts[index];
-            self.counts[index] += other.counts[index];
-        }
-    }
-
-    fn finish(&mut self) {
-        for index in 0..N {
-            self.blank[index] = self.amounts[index].is_zero() && self.counts[index] == 0;
-        }
-    }
-
-    fn write_pairs(
-        &self,
-        ws: &mut Worksheet,
-        row: u32,
-        cols: [u16; N],
-        money: &Format,
-        count: &Format,
-        blank: &Format,
-    ) -> Result<(), ReportError> {
-        for (col, index) in cols.into_iter().zip(0..N) {
-            if self.blank[index] {
-                ws.write_blank(row, col, blank)?;
-                ws.write_blank(row, col + 1, blank)?;
-            } else {
-                ws.write_with_format(row, col, self.amounts[index], money)?;
-                ws.write_number_with_format(row, col + 1, self.counts[index] as f64, count)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// 报表规则第4.2.1/4.7.1节：数码单行合并 A:B，空大类不附总计，其余大类后附总计并纵向合并 A 列，末行写全表总计。
-fn write_category_table<'a, const N: usize, B>(
-    ws: &mut Worksheet,
-    mut row_idx: u32,
-    s: &StylePool,
-    groups: impl IntoIterator<Item = (&'a str, PairCells<N>, Vec<(&'a str, B)>)>,
-    show_brand: impl Fn(B) -> PairCells<N>,
-    write_row: impl Fn(&mut Worksheet, u32, PairCells<N>, bool) -> Result<(), ReportError>,
-) -> Result<(), ReportError> {
-    let mut grand = PairCells::zero();
-    for (cat, digital_row, brands) in groups {
-        if cat == "数码" {
-            grand.add(digital_row);
-            ws.set_row_height(row_idx, 22.0)?;
-            ws.merge_range(row_idx, 0, row_idx, 1, cat, &s.subtotal_text_center)?;
-            write_row(ws, row_idx, digital_row, true)?;
-            row_idx += 1;
-            continue;
-        }
-        let start_row = row_idx;
-        let mut category = PairCells::zero();
-        for (brand, metrics) in brands {
-            let shown = show_brand(metrics);
-            category.add(shown);
-            grand.add(shown);
-            ws.set_row_height(row_idx, 22.0)?;
-            ws.write_string_with_format(row_idx, 0, cat, &s.normal_cells.text_center)?;
-            ws.write_string_with_format(row_idx, 1, brand, &s.normal_cells.text_left)?;
-            write_row(ws, row_idx, shown, false)?;
-            row_idx += 1;
-        }
-        // 空财务大类只有未匹配行，不再加一行与它相同的总计。
-        if cat.is_empty() {
-            if row_idx > start_row + 1 {
-                ws.merge_range(
-                    start_row,
-                    0,
-                    row_idx - 1,
-                    0,
-                    cat,
-                    &s.normal_cells.text_center,
-                )?;
-            }
-            continue;
-        }
-        category.finish();
-        ws.set_row_height(row_idx, 22.0)?;
-        ws.write_string_with_format(row_idx, 0, cat, &s.normal_cells.text_center)?;
-        ws.write_string_with_format(row_idx, 1, "总计", &s.tip_row)?;
-        write_row(ws, row_idx, category, true)?;
-        let end_row = row_idx;
-        row_idx += 1;
-        if end_row > start_row {
-            ws.merge_range(start_row, 0, end_row, 0, cat, &s.normal_cells.text_center)?;
-        }
-    }
-    grand.finish();
-    ws.set_row_height(row_idx, 22.0)?;
-    ws.merge_range(row_idx, 0, row_idx, 1, "总计", &s.subtotal_text_center)?;
-    write_row(ws, row_idx, grand, true)
-}
-
-const BRAND_SHOWN: usize = 5;
-const BRAND_PAIR_COLS: [u16; BRAND_SHOWN] = [2, 4, 6, 8, 10];
-
-fn brand_columns(statuses: [(Decimal, i64); 6]) -> PairCells<BRAND_SHOWN> {
-    let mut row = PairCells::zero();
-    for (index, (_, (amt, cnt))) in SUMMARY_STATUSES
-        .into_iter()
-        .zip(statuses)
-        .filter(|(name, _)| *name != "已上传")
-        .enumerate()
-    {
-        row.set(index, amt, cnt);
-    }
-    row
 }
 
 fn write_tip_row(sheet: &mut ReportSheetBuilder<'_>) -> Result<(), ReportError> {
@@ -501,78 +361,6 @@ fn write_summary_line(
     Ok(())
 }
 
-/// 报表规则第4.2.2节：国补发生额、未上传各占两行表头；昨日、今日、本月放在「本月上传情况」下。
-fn write_category_brand_header(sheet: &mut ReportSheetBuilder<'_>) -> Result<(), ReportError> {
-    let top = sheet.cur_row;
-    let ws = &mut *sheet.ws;
-    let fmt = &sheet.styles.col_header_center;
-    for offset in 0..3 {
-        ws.set_row_height(top + offset, 30.0)?;
-    }
-    ws.merge_range(top, 0, top + 2, 0, "财务大类", fmt)?;
-    ws.merge_range(top, 1, top + 2, 1, "品牌", fmt)?;
-    ws.merge_range(top, 2, top + 1, 3, "国补发生额", fmt)?;
-    ws.merge_range(top, 4, top + 1, 5, "未上传", fmt)?;
-    ws.merge_range(top, 6, top, 11, "本月上传情况", fmt)?;
-    ws.merge_range(top + 1, 6, top + 1, 7, "昨日上传", fmt)?;
-    ws.merge_range(top + 1, 8, top + 1, 9, "今日上传", fmt)?;
-    ws.merge_range(top + 1, 10, top + 1, 11, "本月单月累计上传", fmt)?;
-    for col in [2, 4, 6, 8, 10] {
-        ws.write_string_with_format(top + 2, col, "金额（万元）", fmt)?;
-        ws.write_string_with_format(top + 2, col + 1, "数量", fmt)?;
-    }
-    sheet.cur_row += 3;
-    Ok(())
-}
-
-fn build_category_brand_sheet(
-    wb: &mut Workbook,
-    s: &StylePool,
-    summary: &CategoryBrandSummary,
-) -> Result<(), ReportError> {
-    let mut sheet = ReportSheetBuilder::new(wb, "品类品牌汇总", s)?;
-    let mut widths = vec![16.0; 12];
-    widths[1] = 20.0;
-    sheet.set_column_widths(&widths)?.write_title_block(
-        11,
-        "品类品牌汇总",
-        "数据源：销售用券情况统计.xlsx、已上传明细、发票明细.xlsx；已排除退货-原单、退货-退单；金额单位：万元",
-    )?;
-    write_category_brand_header(&mut sheet)?;
-
-    let groups = summary.categories().iter().map(|group| {
-        let brands = group
-            .brands()
-            .iter()
-            .map(|brand| (brand.brand(), brand.statuses()))
-            .collect();
-        (group.category(), brand_columns(group.totals()), brands)
-    });
-    write_category_table(
-        sheet.ws,
-        sheet.cur_row,
-        s,
-        groups,
-        brand_columns,
-        |ws, row, cells, subtotal| {
-            let (money, count, blank) = if subtotal {
-                (
-                    &s.subtotal_money,
-                    &s.subtotal_int_count,
-                    &s.subtotal_text_right,
-                )
-            } else {
-                (
-                    &s.normal_cells.money,
-                    &s.int_count,
-                    &s.normal_cells.text_right,
-                )
-            };
-            cells.write_pairs(ws, row, BRAND_PAIR_COLS, money, count, blank)
-        },
-    )
-}
-
 fn build_failed_records_sheet(
     wb: &mut Workbook,
     s: &StylePool,
@@ -672,9 +460,9 @@ fn build_occurrence_sheet(
     Ok(())
 }
 
-const CLOSING_CELLS: usize = 11;
-const CLOSING_PAIR_COLS: [u16; CLOSING_CELLS] = [2, 4, 6, 8, 11, 13, 15, 17, 19, 24, 26];
-const CLOSING_WIDTH: u16 = 28;
+const CLOSING_CELLS: usize = 10;
+const CLOSING_PAIR_COLS: [u16; CLOSING_CELLS] = [2, 4, 7, 9, 11, 13, 15, 17, 19, 21];
+const CLOSING_WIDTH: u16 = 23;
 
 fn write_closing_header(sheet: &mut ReportSheetBuilder<'_>) -> Result<(), ReportError> {
     let top = sheet.cur_row;
@@ -685,114 +473,197 @@ fn write_closing_header(sheet: &mut ReportSheetBuilder<'_>) -> Result<(), Report
     }
     ws.merge_range(top, 0, top + 2, 0, "财务大类", fmt)?;
     ws.merge_range(top, 1, top + 2, 1, "品牌", fmt)?;
-    ws.merge_range(top, 2, top, 7, "国补发生额", fmt)?;
-    for (col, label) in [(2, "1-11月累计"), (4, "本月新增"), (6, "全年合计")] {
-        ws.merge_range(top + 1, col, top + 1, col + 1, label, fmt)?;
-    }
-    ws.merge_range(top, 8, top + 1, 9, "国补回款", fmt)?;
-    ws.merge_range(top, 10, top + 2, 10, "国补回款率（含审核通过未回款）", fmt)?;
-    ws.merge_range(top, 11, top, 23, "国补未回款额", fmt)?;
+    ws.merge_range(top, 2, top + 1, 3, "国补发生额", fmt)?;
+    ws.merge_range(top, 4, top + 1, 5, "国补回款", fmt)?;
+    ws.merge_range(top, 6, top + 2, 6, "国补回款率（含审核通过未回款）", fmt)?;
+    ws.merge_range(top, 7, top, 16, "国补未回款额", fmt)?;
     for (col, label) in [
-        (11, "审核通过未回款"),
-        (13, "待审核"),
-        (15, "审核失败"),
-        (17, "未上传"),
-        (19, "小计"),
+        (7, "审核通过未回款"),
+        (9, "待审核"),
+        (11, "审核失败"),
+        (13, "未上传"),
+        (15, "小计"),
     ] {
         ws.merge_range(top + 1, col, top + 1, col + 1, label, fmt)?;
     }
-    ws.merge_range(top + 1, 21, top + 1, 23, "未上传分类（台数）", fmt)?;
-    ws.merge_range(top, 24, top, 27, "本月上传情况", fmt)?;
-    ws.merge_range(top + 1, 24, top + 1, 25, "昨日上传", fmt)?;
-    ws.merge_range(top + 1, 26, top + 1, 27, "累计上传", fmt)?;
+    ws.merge_range(top, 17, top, 22, "本月上传情况", fmt)?;
+    for (col, label) in [(17, "昨日上传"), (19, "今日上传"), (21, "累计上传")] {
+        ws.merge_range(top + 1, col, top + 1, col + 1, label, fmt)?;
+    }
     for col in CLOSING_PAIR_COLS {
         ws.write_string_with_format(top + 2, col, "金额（万元）", fmt)?;
         ws.write_string_with_format(top + 2, col + 1, "台数", fmt)?;
-    }
-    for (col, label) in [(21, "无货"), (22, "有货待送"), (23, "其他")] {
-        ws.write_string_with_format(top + 2, col, label, fmt)?;
     }
     sheet.cur_row += 3;
     Ok(())
 }
 
-/// 收尾表一行的显示值。发生额和状态金额已换成万元；小计是四个未回款状态的已舍入金额之和。最后两格是昨日上传和本月累计上传。
-fn show_closing(metrics: super::summary_data::ClosingMetrics) -> PairCells<CLOSING_CELLS> {
-    let mut shown = PairCells::zero();
-    for (index, (amount, count)) in metrics.pairs().into_iter().enumerate().take(8) {
-        shown.set(index, amount, count);
-    }
-    for index in 4..8 {
-        shown.amounts[8] += shown.amounts[index];
-        shown.counts[8] += shown.counts[index];
-    }
-    shown.blank[8] = shown.amounts[8].is_zero() && shown.counts[8] == 0;
-    for (offset, (amount, count)) in metrics.uploads().into_iter().enumerate() {
-        shown.set(9 + offset, amount, count);
-    }
-    shown
+/// 上传回款情况汇总一行的显示值：金额已换算为万元，`blank` 表示舍入后万元金额和台数都为 0。
+#[derive(Clone, Copy)]
+struct ClosingCells {
+    amounts: [Decimal; CLOSING_CELLS],
+    counts: [i64; CLOSING_CELLS],
+    blank: [bool; CLOSING_CELLS],
 }
 
-fn closing_rate(row: PairCells<CLOSING_CELLS>) -> f64 {
-    super::summary_data::div_pct(row.amounts[3] + row.amounts[4], row.amounts[2])
+impl ClosingCells {
+    fn zero() -> Self {
+        Self {
+            amounts: [Decimal::ZERO; CLOSING_CELLS],
+            counts: [0; CLOSING_CELLS],
+            blank: [true; CLOSING_CELLS],
+        }
+    }
+
+    fn set(&mut self, index: usize, amount: Decimal, count: i64) {
+        let wan = to_wan(amount);
+        self.counts[index] = count;
+        self.blank[index] = wan.is_zero() && count == 0;
+        if !self.blank[index] {
+            self.amounts[index] = wan;
+        }
+    }
+
+    fn from_metrics(metrics: super::summary_data::ClosingMetrics) -> Self {
+        let mut shown = Self::zero();
+        for (index, (amount, count)) in metrics.pairs().into_iter().enumerate() {
+            shown.set(index, amount, count);
+        }
+        for index in 2..6 {
+            shown.amounts[6] += shown.amounts[index];
+            shown.counts[6] += shown.counts[index];
+        }
+        shown.blank[6] = shown.amounts[6].is_zero() && shown.counts[6] == 0;
+        for (offset, (amount, count)) in metrics.uploads().into_iter().enumerate() {
+            shown.set(7 + offset, amount, count);
+        }
+        shown
+    }
+
+    fn add(&mut self, other: Self) {
+        for index in 0..CLOSING_CELLS {
+            self.amounts[index] += other.amounts[index];
+            self.counts[index] += other.counts[index];
+        }
+    }
+
+    fn finish(&mut self) {
+        for index in 0..CLOSING_CELLS {
+            self.blank[index] = self.amounts[index].is_zero() && self.counts[index] == 0;
+        }
+    }
+
+    fn write(
+        &self,
+        ws: &mut Worksheet,
+        row: u32,
+        s: &StylePool,
+        subtotal: bool,
+    ) -> Result<(), ReportError> {
+        let (money, count, blank, percent) = if subtotal {
+            (
+                &s.subtotal_money,
+                &s.subtotal_int_count,
+                &s.subtotal_text_right,
+                &s.subtotal_percent,
+            )
+        } else {
+            (
+                &s.normal_cells.money,
+                &s.int_count,
+                &s.normal_cells.text_right,
+                &s.normal_cells.percent,
+            )
+        };
+        for (col, index) in CLOSING_PAIR_COLS.into_iter().zip(0..CLOSING_CELLS) {
+            if self.blank[index] {
+                ws.write_blank(row, col, blank)?;
+                ws.write_blank(row, col + 1, blank)?;
+            } else {
+                ws.write_with_format(row, col, self.amounts[index], money)?;
+                ws.write_number_with_format(row, col + 1, self.counts[index] as f64, count)?;
+            }
+        }
+        let rate = super::summary_data::div_pct(self.amounts[1] + self.amounts[2], self.amounts[0]);
+        ws.write_number_with_format(row, 6, rate, percent)?;
+        Ok(())
+    }
 }
 
-/// 报表规则第4.7节：按财务大类、品牌列出国补发生、回款、未回款和本月上传情况。未上传分类留空。
+/// 报表规则第4.7节：按财务大类、品牌列出国补发生、回款、未回款和本月上传情况。
+/// 数码单行合并 A:B，空大类不附总计，其余大类后附总计并纵向合并 A 列，末行写全表总计。
 fn build_closing_sheet(
     wb: &mut Workbook,
     s: &StylePool,
     summary: &ClosingSummary,
 ) -> Result<(), ReportError> {
-    let mut sheet = ReportSheetBuilder::new(wb, "国补收尾工作表", s)?;
+    let mut sheet = ReportSheetBuilder::new(wb, "上传回款情况汇总", s)?;
     let mut widths = vec![16.0; CLOSING_WIDTH as usize];
     widths[0] = 16.0;
     widths[1] = 18.0;
-    widths[10] = 24.0;
+    widths[6] = 24.0;
     sheet.set_column_widths(&widths)?.write_title_block(
         CLOSING_WIDTH - 1,
-        "国补收尾工作表",
-        "数据源：销售用券情况统计.xlsx、两份已上传明细、发票明细；发生额为单据日期所在月的全部明细，含退货正负相抵；昨日上传、累计上传与品类品牌汇总的昨日上传、本月单月累计上传相同；金额单位：万元；未上传分类留空",
+        "上传回款情况汇总",
+        "数据源：销售用券情况统计.xlsx、两份已上传明细、发票明细；发生额为全部明细，含退货正负相抵；昨日上传、今日上传、累计上传按提交时间汇总；金额单位：万元",
     )?;
     write_closing_header(&mut sheet)?;
 
-    let groups = summary.categories().iter().map(|group| {
-        let brands = group
-            .brands()
-            .iter()
-            .map(|brand| (brand.brand(), brand.metrics()))
-            .collect();
-        (group.category(), show_closing(group.totals()), brands)
-    });
-    write_category_table(
-        sheet.ws,
-        sheet.cur_row,
-        s,
-        groups,
-        show_closing,
-        |ws, row, shown, subtotal| {
-            let (money, count, blank, percent) = if subtotal {
-                (
-                    &s.subtotal_money,
-                    &s.subtotal_int_count,
-                    &s.subtotal_text_right,
-                    &s.subtotal_percent,
-                )
-            } else {
-                (
-                    &s.normal_cells.money,
-                    &s.int_count,
-                    &s.normal_cells.text_right,
-                    &s.normal_cells.percent,
-                )
-            };
-            shown.write_pairs(ws, row, CLOSING_PAIR_COLS, money, count, blank)?;
-            ws.write_number_with_format(row, 10, closing_rate(shown), percent)?;
-            for col in 21..24 {
-                ws.write_blank(row, col, blank)?;
+    let ws = &mut *sheet.ws;
+    let mut row_idx = sheet.cur_row;
+    let mut grand = ClosingCells::zero();
+    for group in summary.categories() {
+        let cat = group.category();
+        if cat == "数码" {
+            let digital = ClosingCells::from_metrics(group.totals());
+            grand.add(digital);
+            ws.set_row_height(row_idx, 22.0)?;
+            ws.merge_range(row_idx, 0, row_idx, 1, cat, &s.subtotal_text_center)?;
+            digital.write(ws, row_idx, s, true)?;
+            row_idx += 1;
+            continue;
+        }
+        let start_row = row_idx;
+        let mut category = ClosingCells::zero();
+        for brand in group.brands() {
+            let shown = ClosingCells::from_metrics(brand.metrics());
+            category.add(shown);
+            grand.add(shown);
+            ws.set_row_height(row_idx, 22.0)?;
+            ws.write_string_with_format(row_idx, 0, cat, &s.normal_cells.text_center)?;
+            ws.write_string_with_format(row_idx, 1, brand.brand(), &s.normal_cells.text_left)?;
+            shown.write(ws, row_idx, s, false)?;
+            row_idx += 1;
+        }
+        // 空财务大类只有未匹配行，不再加一行与它相同的总计。
+        if cat.is_empty() {
+            if row_idx > start_row + 1 {
+                ws.merge_range(
+                    start_row,
+                    0,
+                    row_idx - 1,
+                    0,
+                    cat,
+                    &s.normal_cells.text_center,
+                )?;
             }
-            Ok(())
-        },
-    )
+            continue;
+        }
+        category.finish();
+        ws.set_row_height(row_idx, 22.0)?;
+        ws.write_string_with_format(row_idx, 0, cat, &s.normal_cells.text_center)?;
+        ws.write_string_with_format(row_idx, 1, "总计", &s.tip_row)?;
+        category.write(ws, row_idx, s, true)?;
+        let end_row = row_idx;
+        row_idx += 1;
+        if end_row > start_row {
+            ws.merge_range(start_row, 0, end_row, 0, cat, &s.normal_cells.text_center)?;
+        }
+    }
+    grand.finish();
+    ws.set_row_height(row_idx, 22.0)?;
+    ws.merge_range(row_idx, 0, row_idx, 1, "总计", &s.subtotal_text_center)?;
+    grand.write(ws, row_idx, s, true)
 }
 
 #[cfg(test)]
@@ -912,12 +783,11 @@ mod status_tests {
             book.sheet_names(),
             [
                 "汇总",
-                "品类品牌汇总",
+                "上传回款情况汇总",
                 "审核失败明细",
                 "异常回款明细",
                 "异常发票明细",
-                "国补发生情况",
-                "国补收尾工作表"
+                "国补发生情况"
             ]
         );
         let summary = book.worksheet_range("汇总").unwrap();
@@ -931,43 +801,43 @@ mod status_tests {
                 .flatten()
                 .any(|cell| cell_to_string(cell) == "审核终止")
         );
-        let brands = book.worksheet_range("品类品牌汇总").unwrap();
-        assert_eq!(brands.width(), 12);
+        let closing = book.worksheet_range("上传回款情况汇总").unwrap();
+        assert_eq!(closing.width(), 23);
         assert_eq!(
-            brands.get_value((3, 2)),
+            closing.get_value((3, 2)),
             Some(&Data::String("国补发生额".into()))
         );
         assert_eq!(
-            brands.get_value((3, 4)),
-            Some(&Data::String("未上传".into()))
+            closing.get_value((3, 7)),
+            Some(&Data::String("国补未回款额".into()))
         );
         assert_eq!(
-            brands.get_value((3, 6)),
+            closing.get_value((3, 17)),
             Some(&Data::String("本月上传情况".into()))
         );
         assert_eq!(
-            brands.get_value((4, 6)),
+            closing.get_value((4, 17)),
             Some(&Data::String("昨日上传".into()))
         );
         assert_eq!(
-            brands.get_value((4, 8)),
+            closing.get_value((4, 19)),
             Some(&Data::String("今日上传".into()))
         );
         assert_eq!(
-            brands.get_value((4, 10)),
-            Some(&Data::String("本月单月累计上传".into()))
+            closing.get_value((4, 21)),
+            Some(&Data::String("累计上传".into()))
         );
-        for col in [2, 4, 6, 8, 10] {
+        for col in CLOSING_PAIR_COLS {
             assert_eq!(
-                brands.get_value((5, col)),
+                closing.get_value((5, col as u32)),
                 Some(&Data::String("金额（万元）".into()))
             );
             assert_eq!(
-                brands.get_value((5, col + 1)),
-                Some(&Data::String("数量".into()))
+                closing.get_value((5, col as u32 + 1)),
+                Some(&Data::String("台数".into()))
             );
         }
-        let names: Vec<_> = brands
+        let names: Vec<_> = closing
             .rows()
             .skip(6)
             .map(|row| cell_to_string(&row[1]))
@@ -987,19 +857,21 @@ mod status_tests {
             ]
         );
         assert_eq!(
-            brands.get_value((14, 0)),
+            closing.get_value((14, 0)),
             Some(&Data::String("总计".into()))
         );
         for row in 6..15 {
-            for col in 2..12 {
-                assert_eq!(brands.get_value((row, col)), Some(&Data::Empty));
+            for col in CLOSING_PAIR_COLS {
+                assert_eq!(closing.get_value((row, col as u32)), Some(&Data::Empty));
+                assert_eq!(closing.get_value((row, col as u32 + 1)), Some(&Data::Empty));
             }
+            assert_eq!(closing.get_value((row, 6)), Some(&Data::Float(0.0)));
         }
         {
             let xml = zip_entry(&path, "xl/worksheets/sheet2.xml");
             for merge in [
-                "A1:L1", "A2:L2", "C4:D5", "E4:F5", "G4:L4", "G5:H5", "I5:J5", "K5:L5", "A7:A10",
-                "A11:A14", "A15:B15",
+                "A1:W1", "A2:W2", "C4:D5", "E4:F5", "G4:G6", "H4:Q4", "R4:W4", "R5:S5", "T5:U5",
+                "V5:W5", "A7:A10", "A11:A14", "A15:B15",
             ] {
                 assert!(
                     xml.contains(&format!("<mergeCell ref=\"{merge}\"/>")),
@@ -1027,7 +899,6 @@ mod status_tests {
             ("A", "ZeroAmount", 0.0, 2.0, "未上传"),
             ("A", "NoneState", 10000.0, 1.0, "其他"),
             ("A", "Zero", 0.0, 0.0, "未上传"),
-            ("A", "Return", 10000.0, 1.0, "退货-原单"),
             ("", "", 0.0, 0.0, ""),
         ]
         .into_iter()
@@ -1043,8 +914,8 @@ mod status_tests {
         source.save(input.join("销售用券情况统计.xlsx")).unwrap();
         generate_summary_workbook(&input, &path).unwrap();
         let mut book = open_workbook_auto(&path).unwrap();
-        let brands = book.worksheet_range("品类品牌汇总").unwrap();
-        let names: Vec<_> = brands
+        let closing = book.worksheet_range("上传回款情况汇总").unwrap();
+        let names: Vec<_> = closing
             .rows()
             .skip(6)
             .map(|row| cell_to_string(&row[1]))
@@ -1064,54 +935,49 @@ mod status_tests {
                 ""
             ]
         );
+        // 全表总计：发生额 10万 / 12台，已回款 1万 / 1台，未回款小计 8万 / 10台，未上传 -1万 / 1台。
         assert_eq!(
-            brands.get_value((15, 0)),
+            closing.get_value((15, 0)),
             Some(&Data::String("总计".into()))
         );
-        assert_eq!(brands.get_value((15, 2)), Some(&Data::Float(9.0)));
-        assert_eq!(brands.get_value((15, 3)), Some(&Data::Float(11.0)));
-        assert_eq!(brands.get_value((15, 4)), Some(&Data::Float(-1.0)));
-        assert_eq!(brands.get_value((15, 5)), Some(&Data::Float(1.0)));
-        for col in 6..12 {
-            assert_eq!(brands.get_value((15, col)), Some(&Data::Empty));
+        assert_eq!(closing.get_value((15, 2)), Some(&Data::Float(10.0)));
+        assert_eq!(closing.get_value((15, 3)), Some(&Data::Float(12.0)));
+        assert_eq!(closing.get_value((15, 4)), Some(&Data::Float(1.0)));
+        assert_eq!(closing.get_value((15, 5)), Some(&Data::Float(1.0)));
+        assert_eq!(closing.get_value((15, 13)), Some(&Data::Float(-1.0)));
+        assert_eq!(closing.get_value((15, 14)), Some(&Data::Float(1.0)));
+        assert_eq!(closing.get_value((15, 15)), Some(&Data::Float(8.0)));
+        assert_eq!(closing.get_value((15, 16)), Some(&Data::Float(10.0)));
+        for col in 17..23 {
+            assert_eq!(closing.get_value((15, col)), Some(&Data::Empty));
         }
-        // A 大类总计：国补发生额 14 万 / 12，未上传 4 万 / 2。
+        // A 大类总计：发生额 15万 / 13台，未上传 4万 / 2台，未回款小计 13万 / 11台。
         assert_eq!(
-            brands.get_value((12, 1)),
+            closing.get_value((12, 1)),
             Some(&Data::String("总计".into()))
         );
-        assert_eq!(brands.get_value((12, 2)), Some(&Data::Float(14.0)));
-        assert_eq!(brands.get_value((12, 3)), Some(&Data::Float(12.0)));
-        assert_eq!(brands.get_value((12, 4)), Some(&Data::Float(4.0)));
-        assert_eq!(brands.get_value((12, 5)), Some(&Data::Float(2.0)));
-        assert_eq!(brands.get_value((7, 0)), Some(&Data::String("A".into())));
-        assert_eq!(brands.get_value((13, 0)), Some(&Data::String("Z".into())));
-        // 空大类、NoneState、Zero：数值留空。空大类不加总计。
-        for row in [6, 7, 9] {
-            for col in 2..12 {
+        assert_eq!(closing.get_value((12, 2)), Some(&Data::Float(15.0)));
+        assert_eq!(closing.get_value((12, 3)), Some(&Data::Float(13.0)));
+        assert_eq!(closing.get_value((12, 13)), Some(&Data::Float(4.0)));
+        assert_eq!(closing.get_value((12, 14)), Some(&Data::Float(2.0)));
+        assert_eq!(closing.get_value((12, 15)), Some(&Data::Float(13.0)));
+        assert_eq!(closing.get_value((12, 16)), Some(&Data::Float(11.0)));
+        assert_eq!(closing.get_value((7, 0)), Some(&Data::String("A".into())));
+        assert_eq!(closing.get_value((13, 0)), Some(&Data::String("Z".into())));
+        // 空大类与 Zero 金额台数全留空；空大类不加总计。
+        for row in [6, 9] {
+            for col in CLOSING_PAIR_COLS {
                 assert_eq!(
-                    brands.get_value((row, col)),
+                    closing.get_value((row, col as u32)),
                     Some(&Data::Empty),
                     "row {row} col {col}"
                 );
             }
         }
-        // Uploaded：国补发生额=10万/10，未上传及本月上传情况留空。
-        assert_eq!(brands.get_value((8, 2)), Some(&Data::Float(10.0)));
-        assert_eq!(brands.get_value((8, 3)), Some(&Data::Float(10.0)));
-        for col in 4..12 {
-            assert_eq!(brands.get_value((8, col)), Some(&Data::Empty));
-        }
-        // ZeroAmount、ZeroQty、Negative：国补发生额与未上传一致（万元），本月上传情况留空。
-        for (row, amount, quantity) in [(10, 0.0, 2.0), (11, 4.0, 0.0), (13, -5.0, -1.0)] {
-            assert_eq!(brands.get_value((row, 2)), Some(&Data::Float(amount)));
-            assert_eq!(brands.get_value((row, 3)), Some(&Data::Float(quantity)));
-            assert_eq!(brands.get_value((row, 4)), Some(&Data::Float(amount)));
-            assert_eq!(brands.get_value((row, 5)), Some(&Data::Float(quantity)));
-            for col in 6..12 {
-                assert_eq!(brands.get_value((row, col)), Some(&Data::Empty));
-            }
-        }
+        // NoneState：仅计发生额 1万 / 1台，状态列留空。
+        assert_eq!(closing.get_value((7, 2)), Some(&Data::Float(1.0)));
+        assert_eq!(closing.get_value((7, 3)), Some(&Data::Float(1.0)));
+        assert_eq!(closing.get_value((7, 15)), Some(&Data::Empty));
         {
             let xml = zip_entry(&path, "xl/worksheets/sheet2.xml");
             assert!(!xml.contains("<mergeCell ref=\"A7:A8\"/>"));
@@ -1461,53 +1327,6 @@ mod status_tests {
     }
 
     #[test]
-    fn wan_grand_total_is_the_sum_of_rounded_rows() {
-        let sales = SheetData::new(vec![
-            vec![
-                Data::String("财务大类".into()),
-                Data::String("品牌".into()),
-                Data::String("补贴额".into()),
-                Data::String("数量".into()),
-                Data::String("备注".into()),
-            ],
-            vec![
-                Data::String("冰箱".into()),
-                Data::String("海尔".into()),
-                Data::Float(140.0),
-                Data::Float(1.0),
-                Data::String("未上传".into()),
-            ],
-            vec![
-                Data::String("冰箱".into()),
-                Data::String("美的".into()),
-                Data::Float(140.0),
-                Data::Float(1.0),
-                Data::String("未上传".into()),
-            ],
-        ]);
-        let summary = CategoryBrandSummary::from_sales(&sales).unwrap();
-        let path =
-            crate::test_support::unique_temp_path("wan-rounded-total").with_extension("xlsx");
-        let mut wb = Workbook::new();
-        build_category_brand_sheet(&mut wb, &StylePool::default(), &summary).unwrap();
-        wb.save(&path).unwrap();
-        let mut book = calamine::open_workbook_auto(&path).unwrap();
-        let sheet = calamine::Reader::worksheet_range(&mut book, "品类品牌汇总").unwrap();
-        std::fs::remove_file(&path).unwrap();
-        // 140 元 = 0.014 万元，显示 0.01。两行之和是 0.02，不是精确合计 0.028 显示成的 0.03。
-        for row in [6, 7] {
-            assert_eq!(sheet.get_value((row, 2)), Some(&Data::Float(0.01)));
-            assert_eq!(sheet.get_value((row, 4)), Some(&Data::Float(0.01)));
-        }
-        assert_eq!(sheet.get_value((8, 1)), Some(&Data::String("总计".into())));
-        assert_eq!(sheet.get_value((8, 2)), Some(&Data::Float(0.02)));
-        assert_eq!(sheet.get_value((8, 4)), Some(&Data::Float(0.02)));
-        assert_eq!(sheet.get_value((9, 0)), Some(&Data::String("总计".into())));
-        assert_eq!(sheet.get_value((9, 2)), Some(&Data::Float(0.02)));
-        assert_eq!(sheet.get_value((9, 4)), Some(&Data::Float(0.02)));
-    }
-
-    #[test]
     fn summary_difference_rows_use_already_rounded_amounts() {
         let sales = SheetData::new(vec![
             vec![
@@ -1573,7 +1392,7 @@ mod status_tests {
     }
 
     #[test]
-    fn category_brand_sheet_writes_wan_units() {
+    fn closing_sheet_merges_digital_into_single_row() {
         let sales = SheetData::new(vec![
             vec![
                 Data::String("财务大类".into()),
@@ -1581,113 +1400,7 @@ mod status_tests {
                 Data::String("补贴额".into()),
                 Data::String("数量".into()),
                 Data::String("备注".into()),
-                Data::String("参考号".into()),
-                Data::String("数电发票号码".into()),
                 Data::String("单据日期".into()),
-            ],
-            vec![
-                Data::String("冰箱".into()),
-                Data::String("海尔".into()),
-                Data::Float(500.0),
-                Data::Float(1.0),
-                Data::String("已回款".into()),
-                Data::String("R1".into()),
-                Data::String("INV1".into()),
-            ],
-            vec![
-                Data::String("冰箱".into()),
-                Data::String("海尔".into()),
-                Data::Float(300.0),
-                Data::Float(1.0),
-                Data::String("待审核".into()),
-                Data::String("R2".into()),
-                Data::String("INV2".into()),
-            ],
-        ]);
-        let app_upload = SheetData::new(vec![
-            vec![
-                Data::String("实时清分UUID".into()),
-                Data::String("检索参考号".into()),
-                Data::String("发票号码".into()),
-                Data::String("状态".into()),
-                Data::String("提交时间".into()),
-                Data::String("更新时间".into()),
-                Data::String("补贴金额".into()),
-            ],
-            vec![
-                Data::String("U1".into()),
-                Data::String("R1".into()),
-                Data::String("INV1".into()),
-                Data::String("已回款".into()),
-                Data::String("2026-12-12 09:00:00".into()),
-                Data::String("2026-12-12 10:00:00".into()),
-                Data::Float(500.0),
-            ],
-            vec![
-                Data::String("U2".into()),
-                Data::String("R2".into()),
-                Data::String("INV2".into()),
-                Data::String("待审核".into()),
-                Data::String("2026-12-01 09:00:00".into()),
-                Data::String("2026-12-01 10:00:00".into()),
-                Data::Float(300.0),
-            ],
-        ]);
-        let dig_upload = SheetData::new(vec![vec![
-            Data::String("实时清分UUID".into()),
-            Data::String("检索参考号".into()),
-            Data::String("发票号码".into()),
-            Data::String("状态".into()),
-            Data::String("提交时间".into()),
-            Data::String("更新时间".into()),
-            Data::String("补贴金额".into()),
-        ]]);
-        let invoices = SheetData::new(vec![vec![
-            Data::String("数电发票号码".into()),
-            Data::String("大类".into()),
-            Data::String("品牌".into()),
-        ]]);
-        let uploads = CurrentUploads::from_sheets(&app_upload, &dig_upload).unwrap();
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
-        let (summary, _, _) =
-            summaries(&sales, &app_upload, &dig_upload, &uploads, &invoices, today).unwrap();
-        let path = crate::test_support::unique_temp_path("cat-brand-units").with_extension("xlsx");
-        let mut wb = Workbook::new();
-        build_category_brand_sheet(&mut wb, &StylePool::default(), &summary).unwrap();
-        wb.save(&path).unwrap();
-
-        let mut book = calamine::open_workbook_auto(&path).unwrap();
-        let sheet = calamine::Reader::worksheet_range(&mut book, "品类品牌汇总").unwrap();
-        std::fs::remove_file(&path).unwrap();
-        // row 6 (海尔)：金额均为万元。800 元 = 0.08 万元；今日 500 元 = 0.05 万元。昨日无记录。
-        assert_eq!(sheet.get_value((6, 2)), Some(&Data::Float(0.08)));
-        assert_eq!(sheet.get_value((6, 3)), Some(&Data::Float(2.0)));
-        assert_eq!(sheet.get_value((6, 4)), Some(&Data::Empty));
-        assert_eq!(sheet.get_value((6, 5)), Some(&Data::Empty));
-        assert_eq!(sheet.get_value((6, 6)), Some(&Data::Empty));
-        assert_eq!(sheet.get_value((6, 7)), Some(&Data::Empty));
-        assert_eq!(sheet.get_value((6, 8)), Some(&Data::Float(0.05)));
-        assert_eq!(sheet.get_value((6, 9)), Some(&Data::Float(1.0)));
-        assert_eq!(sheet.get_value((6, 10)), Some(&Data::Float(0.08)));
-        assert_eq!(sheet.get_value((6, 11)), Some(&Data::Float(2.0)));
-        // 大类总计与唯一品牌行相同，全表总计再重复这一行。
-        assert_eq!(sheet.get_value((7, 1)), Some(&Data::String("总计".into())));
-        assert_eq!(sheet.get_value((7, 2)), Some(&Data::Float(0.08)));
-        assert_eq!(sheet.get_value((7, 8)), Some(&Data::Float(0.05)));
-        assert_eq!(sheet.get_value((7, 10)), Some(&Data::Float(0.08)));
-        assert_eq!(sheet.get_value((8, 0)), Some(&Data::String("总计".into())));
-        assert_eq!(sheet.get_value((8, 2)), Some(&Data::Float(0.08)));
-    }
-
-    #[test]
-    fn category_brand_sheet_merges_digital_into_single_row() {
-        let sales = SheetData::new(vec![
-            vec![
-                Data::String("财务大类".into()),
-                Data::String("品牌".into()),
-                Data::String("补贴额".into()),
-                Data::String("数量".into()),
-                Data::String("备注".into()),
             ],
             vec![
                 Data::String("数码".into()),
@@ -1695,6 +1408,7 @@ mod status_tests {
                 Data::Float(10000.0),
                 Data::Float(2.0),
                 Data::String("已回款".into()),
+                Data::String("2026-03-01".into()),
             ],
             vec![
                 Data::String("数码".into()),
@@ -1702,18 +1416,18 @@ mod status_tests {
                 Data::Float(5000.0),
                 Data::Float(1.0),
                 Data::String("未上传".into()),
+                Data::String("2026-12-01".into()),
             ],
         ]);
-        let summary = CategoryBrandSummary::from_sales(&sales).unwrap();
-        let path =
-            crate::test_support::unique_temp_path("cat-brand-digital").with_extension("xlsx");
+        let summary = ClosingSummary::from_sales(&sales).unwrap();
+        let path = crate::test_support::unique_temp_path("closing-digital").with_extension("xlsx");
         let mut wb = Workbook::new();
-        build_category_brand_sheet(&mut wb, &StylePool::default(), &summary).unwrap();
+        build_closing_sheet(&mut wb, &StylePool::default(), &summary).unwrap();
         wb.save(&path).unwrap();
 
         let xml = zip_entry(&path, "xl/worksheets/sheet1.xml");
         let mut book = calamine::open_workbook_auto(&path).unwrap();
-        let sheet = calamine::Reader::worksheet_range(&mut book, "品类品牌汇总").unwrap();
+        let sheet = calamine::Reader::worksheet_range(&mut book, "上传回款情况汇总").unwrap();
         std::fs::remove_file(&path).unwrap();
 
         // 数码 1 行（Row 7）加末行总计（Row 8）。数码不展开品牌。
@@ -1724,22 +1438,23 @@ mod status_tests {
         assert_eq!(sheet.get_value((6, 1)), Some(&Data::Empty));
         assert_eq!(sheet.get_value((6, 2)), Some(&Data::Float(1.5)));
         assert_eq!(sheet.get_value((6, 3)), Some(&Data::Float(3.0)));
-        assert_eq!(sheet.get_value((6, 4)), Some(&Data::Float(0.5)));
-        assert_eq!(sheet.get_value((6, 5)), Some(&Data::Float(1.0)));
-        assert_eq!(sheet.get_value((6, 6)), Some(&Data::Empty));
-        assert_eq!(sheet.get_value((6, 7)), Some(&Data::Empty));
-        assert_eq!(sheet.get_value((6, 8)), Some(&Data::Empty));
-        assert_eq!(sheet.get_value((6, 9)), Some(&Data::Empty));
-        assert_eq!(sheet.get_value((6, 10)), Some(&Data::Empty));
-        assert_eq!(sheet.get_value((6, 11)), Some(&Data::Empty));
+        assert_eq!(sheet.get_value((6, 4)), Some(&Data::Float(1.0)));
+        assert_eq!(sheet.get_value((6, 5)), Some(&Data::Float(2.0)));
+        assert_eq!(sheet.get_value((6, 13)), Some(&Data::Float(0.5)));
+        assert_eq!(sheet.get_value((6, 14)), Some(&Data::Float(1.0)));
+        assert_eq!(sheet.get_value((6, 15)), Some(&Data::Float(0.5)));
+        assert_eq!(sheet.get_value((6, 16)), Some(&Data::Float(1.0)));
+        for col in 17..23 {
+            assert_eq!(sheet.get_value((6, col)), Some(&Data::Empty));
+        }
         assert_eq!(sheet.get_value((7, 0)), Some(&Data::String("总计".into())));
         assert_eq!(sheet.get_value((7, 2)), Some(&Data::Float(1.5)));
-        assert_eq!(sheet.get_value((7, 4)), Some(&Data::Float(0.5)));
+        assert_eq!(sheet.get_value((7, 13)), Some(&Data::Float(0.5)));
     }
 
-    /// 报表规则第4.7节：12 月发生额落在对应列。本夹具没有已上传，上传列留空；未上传分类留空。
+    /// 报表规则第4.7节：国补发生额落在 C–D，回款率落在 G。本夹具没有已上传，上传列留空。
     #[test]
-    fn closing_sheet_places_december_amount_and_leaves_reserved_columns_blank() {
+    fn closing_sheet_places_occurrence_amount_and_blanks_empty_uploads() {
         let row = |cells: &[&str]| -> Vec<Data> {
             cells
                 .iter()
@@ -1747,9 +1462,9 @@ mod status_tests {
                 .collect()
         };
         let sales = SheetData::new(vec![
-            row(&["财务大类", "品牌", "补贴额", "数量", "备注", "单据日期"]),
-            row(&["冰箱", "海尔", "100", "1", "已回款", "2026-12-01"]),
-            row(&["数码", "华为", "8", "1", "未上传", "2026-11-02"]),
+            row(&["财务大类", "品牌", "补贴额", "数量", "备注"]),
+            row(&["冰箱", "海尔", "100", "1", "已回款"]),
+            row(&["数码", "华为", "8", "1", "未上传"]),
         ]);
         let summary = ClosingSummary::from_sales(&sales).unwrap();
         let path = crate::test_support::unique_temp_path("closing-sheet").with_extension("xlsx");
@@ -1757,54 +1472,55 @@ mod status_tests {
         build_closing_sheet(&mut wb, &StylePool::default(), &summary).unwrap();
         wb.save(&path).unwrap();
         let mut book = calamine::open_workbook_auto(&path).unwrap();
-        let sheet = calamine::Reader::worksheet_range(&mut book, "国补收尾工作表").unwrap();
+        let sheet = calamine::Reader::worksheet_range(&mut book, "上传回款情况汇总").unwrap();
         let xml = zip_entry(&path, "xl/worksheets/sheet1.xml");
         std::fs::remove_file(&path).unwrap();
 
+        assert_eq!(sheet.width(), 23);
         assert_eq!(
             cell_to_string(sheet.get_value((3, 2)).unwrap()),
             "国补发生额"
         );
         assert_eq!(
-            cell_to_string(sheet.get_value((3, 10)).unwrap()),
+            cell_to_string(sheet.get_value((3, 6)).unwrap()),
             "国补回款率（含审核通过未回款）"
         );
-        assert_eq!(cell_to_string(sheet.get_value((4, 4)).unwrap()), "本月新增");
         assert_eq!(
-            cell_to_string(sheet.get_value((3, 24)).unwrap()),
+            cell_to_string(sheet.get_value((3, 17)).unwrap()),
             "本月上传情况"
         );
         assert_eq!(
-            cell_to_string(sheet.get_value((4, 21)).unwrap()),
-            "未上传分类（台数）"
+            cell_to_string(sheet.get_value((4, 17)).unwrap()),
+            "昨日上传"
         );
-        assert_eq!(cell_to_string(sheet.get_value((5, 21)).unwrap()), "无货");
         assert_eq!(
-            cell_to_string(sheet.get_value((5, 22)).unwrap()),
-            "有货待送"
+            cell_to_string(sheet.get_value((4, 19)).unwrap()),
+            "今日上传"
         );
-        assert_eq!(cell_to_string(sheet.get_value((5, 23)).unwrap()), "其他");
+        assert_eq!(
+            cell_to_string(sheet.get_value((4, 21)).unwrap()),
+            "累计上传"
+        );
         assert_eq!(
             cell_to_string(sheet.get_value((5, 2)).unwrap()),
             "金额（万元）"
         );
-        // 海尔：12 月 100 元显示 0.01 万元 / 1 台，回款率 100%。1–11 月留空。
-        assert_eq!(sheet.get_value((6, 2)), Some(&Data::Empty));
+        // 海尔：100 元显示 0.01 万元 / 1 台，回款率 100%。
+        assert_eq!(sheet.get_value((6, 2)), Some(&Data::Float(0.01)));
+        assert_eq!(sheet.get_value((6, 3)), Some(&Data::Float(1.0)));
         assert_eq!(sheet.get_value((6, 4)), Some(&Data::Float(0.01)));
-        assert_eq!(sheet.get_value((6, 5)), Some(&Data::Float(1.0)));
-        assert_eq!(sheet.get_value((6, 8)), Some(&Data::Float(0.01)));
-        assert_eq!(sheet.get_value((6, 10)), Some(&Data::Float(1.0)));
-        for col in 21..28 {
+        assert_eq!(sheet.get_value((6, 6)), Some(&Data::Float(1.0)));
+        for col in 17..23 {
             assert_eq!(sheet.get_value((6, col)), Some(&Data::Empty), "col {col}");
         }
         // 8 元显示 0.00 万元，台数仍写出。全表总计加的是已舍入行：0.01 + 0.00。
         assert_eq!(sheet.get_value((8, 0)), Some(&Data::String("数码".into())));
         assert_eq!(sheet.get_value((8, 2)), Some(&Data::Float(0.0)));
         assert_eq!(sheet.get_value((8, 3)), Some(&Data::Float(1.0)));
-        assert_eq!(sheet.get_value((8, 17)), Some(&Data::Float(0.0)));
-        assert_eq!(sheet.get_value((9, 6)), Some(&Data::Float(0.01)));
+        assert_eq!(sheet.get_value((8, 13)), Some(&Data::Float(0.0)));
+        assert_eq!(sheet.get_value((9, 2)), Some(&Data::Float(0.01)));
         for merge in [
-            "A4:A6", "C4:H4", "I4:J5", "K4:K6", "L4:X4", "Y4:AB4", "A9:B9",
+            "A1:W1", "A4:A6", "C4:D5", "E4:F5", "G4:G6", "H4:Q4", "R4:W4", "A9:B9",
         ] {
             assert!(
                 xml.contains(&format!("<mergeCell ref=\"{merge}\"/>")),
@@ -1813,7 +1529,7 @@ mod status_tests {
         }
     }
 
-    /// 报表规则第4.7.1节：昨日与本月累计写入 Y–AB；大类总计加已舍入万元。未上传分类仍留空。
+    /// 报表规则第4.7.1节：昨日、今日与本月累计写入 R–W；大类总计加已舍入万元。
     #[test]
     fn closing_sheet_writes_yesterday_and_month_uploads() {
         let text = |value: &str| Data::String(value.into());
@@ -1824,7 +1540,6 @@ mod status_tests {
                 text("补贴额"),
                 text("数量"),
                 text("备注"),
-                text("单据日期"),
                 text("参考号"),
             ],
             vec![
@@ -1833,7 +1548,6 @@ mod status_tests {
                 text("1"),
                 text("1"),
                 text("已回款"),
-                text("2026-03-01"),
                 text("A"),
             ],
             vec![
@@ -1842,7 +1556,6 @@ mod status_tests {
                 text("1"),
                 text("1"),
                 text("已回款"),
-                text("2026-03-01"),
                 text("B"),
             ],
             vec![
@@ -1851,7 +1564,6 @@ mod status_tests {
                 text("1"),
                 text("1"),
                 text("已回款"),
-                text("2026-03-01"),
                 text("C"),
             ],
         ]);
@@ -1884,7 +1596,7 @@ mod status_tests {
         let empty = SheetData::new(vec![uploads[0].clone()]);
         let invoices = SheetData::new(vec![vec![text("数电发票号码"), text("大类"), text("品牌")]]);
         let current = CurrentUploads::from_sheets(&uploads, &empty).unwrap();
-        let (_, summary, _) = summaries(
+        let (summary, _) = ClosingSummary::calculate_with_uploads(
             &sales,
             &uploads,
             &empty,
@@ -1898,17 +1610,20 @@ mod status_tests {
         build_closing_sheet(&mut wb, &StylePool::default(), &summary).unwrap();
         wb.save(&path).unwrap();
         let mut book = calamine::open_workbook_auto(&path).unwrap();
-        let sheet = calamine::Reader::worksheet_range(&mut book, "国补收尾工作表").unwrap();
+        let sheet = calamine::Reader::worksheet_range(&mut book, "上传回款情况汇总").unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(sheet.get_value((6, 24)), Some(&Data::Float(0.01)));
-        assert_eq!(sheet.get_value((6, 25)), Some(&Data::Float(1.0)));
-        assert_eq!(sheet.get_value((6, 26)), Some(&Data::Float(1.01)));
-        assert_eq!(sheet.get_value((6, 27)), Some(&Data::Float(2.0)));
-        assert_eq!(sheet.get_value((8, 24)), Some(&Data::Float(0.02)));
-        assert_eq!(sheet.get_value((8, 26)), Some(&Data::Float(1.02)));
-        for col in 21..24 {
-            assert_eq!(sheet.get_value((6, col)), Some(&Data::Empty), "col {col}");
-        }
+        assert_eq!(sheet.width(), 23);
+        assert_eq!(sheet.get_value((6, 17)), Some(&Data::Float(0.01)));
+        assert_eq!(sheet.get_value((6, 18)), Some(&Data::Float(1.0)));
+        assert_eq!(sheet.get_value((6, 19)), Some(&Data::Float(1.0)));
+        assert_eq!(sheet.get_value((6, 20)), Some(&Data::Float(1.0)));
+        assert_eq!(sheet.get_value((6, 21)), Some(&Data::Float(1.01)));
+        assert_eq!(sheet.get_value((6, 22)), Some(&Data::Float(2.0)));
+        assert_eq!(sheet.get_value((7, 19)), Some(&Data::Empty));
+        assert_eq!(sheet.get_value((7, 20)), Some(&Data::Empty));
+        assert_eq!(sheet.get_value((8, 17)), Some(&Data::Float(0.02)));
+        assert_eq!(sheet.get_value((8, 19)), Some(&Data::Float(1.0)));
+        assert_eq!(sheet.get_value((8, 21)), Some(&Data::Float(1.02)));
     }
 
     /// 140 元显示 0.01 万元。两行之和是 0.02，不是 280 元一次舍入成的 0.03。
@@ -1921,9 +1636,9 @@ mod status_tests {
                 .collect()
         };
         let sales = SheetData::new(vec![
-            row(&["财务大类", "品牌", "补贴额", "数量", "备注", "单据日期"]),
-            row(&["冰箱", "海尔", "140", "1", "未上传", "2026-03-01"]),
-            row(&["冰箱", "美的", "140", "1", "未上传", "2026-03-02"]),
+            row(&["财务大类", "品牌", "补贴额", "数量", "备注"]),
+            row(&["冰箱", "海尔", "140", "1", "未上传"]),
+            row(&["冰箱", "美的", "140", "1", "未上传"]),
         ]);
         let summary = ClosingSummary::from_sales(&sales).unwrap();
         let path = crate::test_support::unique_temp_path("closing-wan").with_extension("xlsx");
@@ -1931,20 +1646,19 @@ mod status_tests {
         build_closing_sheet(&mut wb, &StylePool::default(), &summary).unwrap();
         wb.save(&path).unwrap();
         let mut book = calamine::open_workbook_auto(&path).unwrap();
-        let sheet = calamine::Reader::worksheet_range(&mut book, "国补收尾工作表").unwrap();
+        let sheet = calamine::Reader::worksheet_range(&mut book, "上传回款情况汇总").unwrap();
         std::fs::remove_file(&path).unwrap();
         for row in [6, 7] {
             assert_eq!(sheet.get_value((row, 2)), Some(&Data::Float(0.01)));
-            assert_eq!(sheet.get_value((row, 17)), Some(&Data::Float(0.01)));
-            assert_eq!(sheet.get_value((row, 19)), Some(&Data::Float(0.01)));
+            assert_eq!(sheet.get_value((row, 13)), Some(&Data::Float(0.01)));
+            assert_eq!(sheet.get_value((row, 15)), Some(&Data::Float(0.01)));
         }
         assert_eq!(sheet.get_value((8, 2)), Some(&Data::Float(0.02)));
-        assert_eq!(sheet.get_value((8, 19)), Some(&Data::Float(0.02)));
+        assert_eq!(sheet.get_value((8, 15)), Some(&Data::Float(0.02)));
         assert_eq!(sheet.get_value((9, 2)), Some(&Data::Float(0.02)));
-        assert_eq!(sheet.get_value((9, 6)), Some(&Data::Float(0.02)));
     }
 
-    /// 100 元与 40 元先舍入成 0.01 和 0.00，除以全年 0.02，回款率是 50%，不是 140/150。
+    /// 100 元与 40 元先舍入成 0.01 和 0.00，除以发生额 0.02，回款率是 50%，不是 140/150。
     #[test]
     fn closing_rate_divides_already_rounded_wan() {
         let row = |cells: &[&str]| -> Vec<Data> {
@@ -1954,10 +1668,10 @@ mod status_tests {
                 .collect()
         };
         let sales = SheetData::new(vec![
-            row(&["财务大类", "品牌", "补贴额", "数量", "备注", "单据日期"]),
-            row(&["冰箱", "海尔", "100", "1", "已回款", "2026-03-01"]),
-            row(&["冰箱", "海尔", "40", "1", "审核通过未回款", "2026-12-02"]),
-            row(&["冰箱", "海尔", "10", "1", "待审核", "2026-12-03"]),
+            row(&["财务大类", "品牌", "补贴额", "数量", "备注"]),
+            row(&["冰箱", "海尔", "100", "1", "已回款"]),
+            row(&["冰箱", "海尔", "40", "1", "审核通过未回款"]),
+            row(&["冰箱", "海尔", "10", "1", "待审核"]),
         ]);
         let summary = ClosingSummary::from_sales(&sales).unwrap();
         let path = crate::test_support::unique_temp_path("closing-rate").with_extension("xlsx");
@@ -1965,12 +1679,12 @@ mod status_tests {
         build_closing_sheet(&mut wb, &StylePool::default(), &summary).unwrap();
         wb.save(&path).unwrap();
         let mut book = calamine::open_workbook_auto(&path).unwrap();
-        let sheet = calamine::Reader::worksheet_range(&mut book, "国补收尾工作表").unwrap();
+        let sheet = calamine::Reader::worksheet_range(&mut book, "上传回款情况汇总").unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(sheet.get_value((6, 6)), Some(&Data::Float(0.02)));
-        assert_eq!(sheet.get_value((6, 8)), Some(&Data::Float(0.01)));
-        assert_eq!(sheet.get_value((6, 11)), Some(&Data::Float(0.0)));
-        assert_eq!(sheet.get_value((6, 10)), Some(&Data::Float(0.5)));
+        assert_eq!(sheet.get_value((6, 2)), Some(&Data::Float(0.02)));
+        assert_eq!(sheet.get_value((6, 4)), Some(&Data::Float(0.01)));
+        assert_eq!(sheet.get_value((6, 7)), Some(&Data::Float(0.0)));
+        assert_eq!(sheet.get_value((6, 6)), Some(&Data::Float(0.5)));
     }
 
     #[test]
@@ -1983,9 +1697,9 @@ mod status_tests {
         };
         // 正负相抵后净额 40 元（万元舍入为 0.00）且净台数 0：品牌行、大类总计、全表总计均留空。
         let sales = SheetData::new(vec![
-            row(&["财务大类", "品牌", "补贴额", "数量", "备注", "单据日期"]),
-            row(&["冰箱", "海尔", "100", "1", "退货-原单", "2026-03-01"]),
-            row(&["冰箱", "海尔", "-60", "-1", "退货-退单", "2026-03-02"]),
+            row(&["财务大类", "品牌", "补贴额", "数量", "备注"]),
+            row(&["冰箱", "海尔", "100", "1", "退货-原单"]),
+            row(&["冰箱", "海尔", "-60", "-1", "退货-退单"]),
         ]);
         let summary = ClosingSummary::from_sales(&sales).unwrap();
         let path = crate::test_support::unique_temp_path("pair-cells-blank").with_extension("xlsx");
@@ -1993,11 +1707,11 @@ mod status_tests {
         build_closing_sheet(&mut wb, &StylePool::default(), &summary).unwrap();
         wb.save(&path).unwrap();
         let mut book = calamine::open_workbook_auto(&path).unwrap();
-        let sheet = calamine::Reader::worksheet_range(&mut book, "国补收尾工作表").unwrap();
+        let sheet = calamine::Reader::worksheet_range(&mut book, "上传回款情况汇总").unwrap();
         std::fs::remove_file(&path).unwrap();
-        // 行 6（海尔）、行 7（冰箱总计）、行 8（全表总计）的 1-11月(col 2,3) 与 全年(col 6,7) 均为空。
+        // 行 6（海尔）、行 7（冰箱总计）、行 8（全表总计）的发生额(col 2,3)均为空。
         for r in [6, 7, 8] {
-            for c in [2, 3, 6, 7] {
+            for c in [2, 3] {
                 assert!(
                     sheet
                         .get_value((r, c))

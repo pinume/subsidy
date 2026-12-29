@@ -112,12 +112,11 @@ fn real_dataset_invariants() {
         wb1.sheet_names(),
         vec![
             "汇总",
-            "品类品牌汇总",
+            "上传回款情况汇总",
             "审核失败明细",
             "异常回款明细",
             "异常发票明细",
-            "国补发生情况",
-            "国补收尾工作表"
+            "国补发生情况"
         ]
     );
 
@@ -165,141 +164,122 @@ fn real_dataset_invariants() {
         "汇总合计 {displayed_yuan} 与销售用券补贴额 {subsidy_total} 相差 {gap} 元，超过两位小数舍入范围"
     );
 
-    let r_cat = wb1.worksheet_range("品类品牌汇总").unwrap();
-    assert!(r_cat.height() > 5);
-    assert_eq!(r_cat.width(), 12);
+    // 上传回款情况汇总（Sheet 2）：校验 23 列结构、各大类总计、数码单行、未回款小计与全表总计一致性。
+    let r_close = wb1.worksheet_range("上传回款情况汇总").unwrap();
+    assert!(r_close.height() > 6);
+    assert_eq!(r_close.width(), 23);
     assert_eq!(
-        r_cat.get_value((3, 6)),
+        r_close.get_value((3, 2)),
+        Some(&Data::String("国补发生额".into()))
+    );
+    assert_eq!(
+        r_close.get_value((3, 4)),
+        Some(&Data::String("国补回款".into()))
+    );
+    assert_eq!(
+        r_close.get_value((3, 6)),
+        Some(&Data::String("国补回款率（含审核通过未回款）".into()))
+    );
+    assert_eq!(
+        r_close.get_value((3, 7)),
+        Some(&Data::String("国补未回款额".into()))
+    );
+    assert_eq!(
+        r_close.get_value((3, 17)),
         Some(&Data::String("本月上传情况".into()))
     );
-    for (col, label) in [
-        (2, "国补发生额"),
-        (4, "未上传"),
-        (6, "昨日上传"),
-        (8, "今日上传"),
-        (10, "本月单月累计上传"),
-    ] {
-        let header_row = if col <= 4 { 3 } else { 4 };
+    for (col, label) in [(17, "昨日上传"), (19, "今日上传"), (21, "累计上传")] {
         assert_eq!(
-            r_cat.get_value((header_row, col)),
+            r_close.get_value((4, col)),
             Some(&Data::String(label.into()))
         );
         assert_eq!(
-            r_cat.get_value((5, col)),
+            r_close.get_value((5, col)),
             Some(&Data::String("金额（万元）".into()))
         );
+        assert_eq!(
+            r_close.get_value((5, col + 1)),
+            Some(&Data::String("台数".into()))
+        );
     }
-    // 有名称的非数码大类在品牌行后附总计，等于这些行已显示的金额与数量。数码与空财务大类不附总计。末行合计品牌行与数码行，不把各大类总计再加一遍。
+    const CLOSE_PAIR_COLS: [usize; 20] = [
+        2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+    ];
     let num = |cell: &Data| match cell {
         Data::Empty => 0.0,
         other => other.as_f64().unwrap(),
     };
     let named = |cell: &Data| matches!(cell, Data::String(text) if !text.is_empty());
     let mut digital_rows = 0usize;
-    let data_rows: Vec<_> = r_cat.rows().skip(6).collect();
+    let data_rows: Vec<_> = r_close.rows().skip(6).collect();
     let (last, body) = data_rows.split_last().unwrap();
     assert_eq!(last[0], Data::String("总计".into()));
     assert!(last[1].is_empty());
-    let mut block_sums = [0.0f64; 10];
+    let mut block_sums = [0.0f64; 20];
     let mut block_brands = 0usize;
     let mut block_unnamed = false;
-    let mut grand_sums = [0.0f64; 10];
+    let mut grand_sums = [0.0f64; 20];
+    let check_row_formulas = |row: &[Data]| {
+        let amt_sum = num(&row[7]) + num(&row[9]) + num(&row[11]) + num(&row[13]);
+        let cnt_sum = num(&row[8]) + num(&row[10]) + num(&row[12]) + num(&row[14]);
+        assert!((num(&row[15]) - amt_sum).abs() < 0.001);
+        assert!((num(&row[16]) - cnt_sum).abs() < 0.001);
+        let occur = num(&row[2]);
+        let expected_rate = if occur == 0.0 {
+            0.0
+        } else {
+            (num(&row[4]) + num(&row[7])) / occur
+        };
+        assert!((num(&row[6]) - expected_rate).abs() < 0.0001);
+    };
     for row in body {
+        check_row_formulas(row);
         if row[0] == Data::String("数码".into()) && row[1].is_empty() {
             assert_eq!(block_brands, 0, "数码前的大类缺少总计");
             digital_rows += 1;
-            for (idx, slot) in grand_sums.iter_mut().enumerate() {
-                *slot += num(&row[2 + idx]);
+            for (idx, col) in CLOSE_PAIR_COLS.into_iter().enumerate() {
+                grand_sums[idx] += num(&row[col]);
             }
         } else if row[1] == Data::String("总计".into()) {
             assert!(block_brands > 0, "总计前没有品牌行");
-            for (idx, expected) in block_sums.into_iter().enumerate() {
-                assert!((num(&row[2 + idx]) - expected).abs() < 0.001);
+            for (idx, col) in CLOSE_PAIR_COLS.into_iter().enumerate() {
+                assert!((num(&row[col]) - block_sums[idx]).abs() < 0.001);
             }
-            block_sums = [0.0; 10];
+            block_sums = [0.0; 20];
             block_brands = 0;
             block_unnamed = false;
         } else if named(&row[0]) && block_brands > 0 {
             assert!(block_unnamed, "大类缺少总计");
-            block_sums = [0.0; 10];
+            block_sums = [0.0; 20];
             block_brands = 1;
             block_unnamed = false;
-            for (idx, slot) in block_sums.iter_mut().enumerate() {
-                *slot += num(&row[2 + idx]);
-            }
-            for (idx, slot) in grand_sums.iter_mut().enumerate() {
-                *slot += num(&row[2 + idx]);
+            for (idx, col) in CLOSE_PAIR_COLS.into_iter().enumerate() {
+                block_sums[idx] += num(&row[col]);
+                grand_sums[idx] += num(&row[col]);
             }
         } else {
             if block_brands == 0 {
                 block_unnamed = !named(&row[0]);
             }
             block_brands += 1;
-            for (idx, slot) in block_sums.iter_mut().enumerate() {
-                *slot += num(&row[2 + idx]);
-            }
-            for (idx, slot) in grand_sums.iter_mut().enumerate() {
-                *slot += num(&row[2 + idx]);
+            for (idx, col) in CLOSE_PAIR_COLS.into_iter().enumerate() {
+                block_sums[idx] += num(&row[col]);
+                grand_sums[idx] += num(&row[col]);
             }
         }
     }
     if block_brands != 0 {
         assert!(block_unnamed, "末尾大类缺少总计");
     }
-    assert_eq!(digital_rows, 1, "品类品牌汇总应仅包含一行合并后的数码汇总");
-    for (idx, expected) in grand_sums.into_iter().enumerate() {
-        assert!((num(&last[2 + idx]) - expected).abs() < 0.001);
-    }
-
-    // 国补收尾工作表包含品类品牌汇总的全部（大类, 品牌）行，并共享昨日/累计上传（Y–AB 对 G–H / K–L）；
-    // 收尾表按 §4.7.1 额外保留仅含退货记录的组合，故以品类品牌汇总为子集按键对齐校验。
-    let r_close = wb1.worksheet_range("国补收尾工作表").unwrap();
-    assert_eq!(r_close.width(), 28);
     assert_eq!(
-        r_close.get_value((4, 4)),
-        Some(&Data::String("本月新增".into()))
+        digital_rows, 1,
+        "上传回款情况汇总应仅包含一行合并后的数码汇总"
     );
-    assert_eq!(
-        r_close.get_value((3, 24)),
-        Some(&Data::String("本月上传情况".into()))
-    );
-    let close_rows: Vec<_> = r_close.rows().skip(6).collect();
-    assert!(close_rows.len() >= data_rows.len());
-    fn index_rows<'a>(rows: &[&'a [Data]]) -> HashMap<(String, String), &'a [Data]> {
-        let mut current_cat = String::new();
-        let mut indexed = HashMap::new();
-        for &row in rows {
-            let cat = text(&row[0]);
-            let brand = text(&row[1]);
-            if !cat.is_empty() {
-                current_cat = cat;
-            } else if brand.is_empty() {
-                current_cat.clear();
-            }
-            let key = if current_cat == "数码" || current_cat == "总计" {
-                (current_cat.clone(), String::new())
-            } else {
-                (current_cat.clone(), brand)
-            };
-            assert!(
-                indexed.insert(key.clone(), row).is_none(),
-                "重复行：{key:?}"
-            );
-        }
-        indexed
+    check_row_formulas(last);
+    for (idx, col) in CLOSE_PAIR_COLS.into_iter().enumerate() {
+        assert!((num(&last[col]) - grand_sums[idx]).abs() < 0.001);
     }
-    let close_by_key = index_rows(&close_rows);
-    for (key, cat_row) in index_rows(&data_rows) {
-        let close_row = close_by_key
-            .get(&key)
-            .unwrap_or_else(|| panic!("国补收尾工作表缺少品类品牌行：{key:?}"));
-        for (cat_col, close_col) in [(6, 24), (7, 25), (10, 26), (11, 27)] {
-            assert_eq!(
-                close_row[close_col], cat_row[cat_col],
-                "上传列不一致：{key:?}"
-            );
-        }
-    }
+    assert_eq!(num(&last[3]), number(6, 6));
 
     // 异常发票明细：按匹配单据号（第8列）升序，空值置后。
     let r_inv_anom = wb1.worksheet_range("异常发票明细").unwrap();

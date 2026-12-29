@@ -10,7 +10,7 @@
 //! `Decimal::from_f64`，这些测试防止回退。`from_f64_retain` 由 `clippy.toml` 禁用。
 
 use super::reader::{cell_to_decimal, read_sheet_rows};
-use super::summary_data::CategoryBrandSummary;
+use super::summary_data::ClosingSummary;
 use crate::io::xlsx_writer::write_table;
 use crate::model::{Column, ColumnType, DecimalScale, Row, Table, Value};
 use crate::reporting::data::SheetData;
@@ -94,7 +94,7 @@ fn roundtrip_cancellation_sums_to_zero() {
     );
 }
 
-/// 品类品牌汇总：同一品类、品牌、状态下金额与数量理论上同时抵消为零，
+/// 上传回款情况汇总：同一品类、品牌、状态下金额与数量理论上同时抵消为零，
 /// 报表留空（条件见 `summary_wb.rs`：`amt.is_zero() && cnt == 0`）。
 #[test]
 fn zero_amount_and_count_summary_cell_stays_zero_after_roundtrip() {
@@ -147,18 +147,13 @@ fn zero_amount_and_count_summary_cell_stays_zero_after_roundtrip() {
             rows,
         };
         let sheet = SheetData::new(roundtrip_table(&table, &format!("cell-{index}")));
-        let summary = CategoryBrandSummary::from_sales(&sheet).unwrap();
-        let brand_statuses = summary.categories()[0].brands()[0].statuses();
-        let cat_totals = summary.categories()[0].totals();
-        let (amount, count) = brand_statuses[1];
-        let shows_dash = [
-            brand_statuses[0],
-            brand_statuses[1],
-            cat_totals[0],
-            cat_totals[1],
-        ]
-        .into_iter()
-        .all(|(amt, cnt)| amt.is_zero() && cnt == 0);
+        let summary = ClosingSummary::from_sales(&sheet).unwrap();
+        let brand_pairs = summary.categories()[0].brands()[0].metrics().pairs();
+        let cat_totals = summary.categories()[0].totals().pairs();
+        let (amount, count) = brand_pairs[1];
+        let shows_dash = [brand_pairs[0], brand_pairs[1], cat_totals[0], cat_totals[1]]
+            .into_iter()
+            .all(|(amt, cnt)| amt.is_zero() && cnt == 0);
         if !shows_dash {
             failures.push(format!("{name}: 金额 {amount}，数量 {count}"));
         }
